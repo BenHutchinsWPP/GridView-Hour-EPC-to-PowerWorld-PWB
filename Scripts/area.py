@@ -335,6 +335,37 @@ def _load_unit_report(load_report: pd.DataFrame, case_units: pd.DataFrame, keyed
     report.index.name = 'AreaNumber'
     return report.reset_index()
 
+# ------------------ Netted gens ------------------
+# EPC gens with one of these IDs stand for behind-the-meter distributed generation, which the PWB has no gens for: its
+# loads are already net of it. Their MW comes off their area's load target (netted_gens()) instead of being generation.
+# Compared upper-cased and stripped. Empty = off: they are ordinary gens, matched by area & GenType.
+NETTED_GEN_IDS: set[str] = set()
+
+def netted_gens(epc_gen: pd.DataFrame, case_gen: pd.DataFrame) -> pd.Series:
+    """
+    Which EPC gens are netted from load: ID in NETTED_GEN_IDS, and no gen with that key in the PWB (one the PWB does
+    model stays generation in both cases).
+    """
+    tagged = epc_gen['ID'].astype(str).str.strip().str.upper().isin(NETTED_GEN_IDS)
+    keyed = epc_gen['ObjectID'].isin(case_gen['ObjectID'])
+    if (tagged & keyed).any():
+        print(f'Netted gens: {(tagged & keyed).sum()} EPC gens with ID {"/".join(sorted(NETTED_GEN_IDS))} are in the PWB too: kept as generation.')
+    return tagged & ~keyed
+
+def _netted_report(load_report: pd.DataFrame, netted: pd.DataFrame) -> pd.DataFrame:
+    """load_report with 'Netted Gen MW' and 'Netted Gens' per area (already in its Target MW). Prints the total, and the areas it takes below 0."""
+    mw = netted['MWSetPoint'].fillna(0.0).groupby(netted['AreaNumber'])
+    areas_of = load_report['AreaNumber']
+    report = load_report.assign(**{'Netted Gen MW': areas_of.map(mw.sum()).fillna(0.0), 'Netted Gens': areas_of.map(mw.size()).fillna(0)})
+    if len(netted):
+        print(f'Netted gens: {len(netted)} EPC gens with ID {"/".join(sorted(NETTED_GEN_IDS))} '
+              f'({netted["MWSetPoint"].sum():,.0f} MW) taken off the load of {mw.ngroups} areas.')
+    over = report[(report['Netted Gens'] > 0) & (report['Target MW +'] < -1e-6)]
+    if len(over):
+        print('WARNING: netted gens exceed the load of area(s) ' + ', '.join(f'{a} (by {-t:,.0f} MW)' for a, t in zip(over['AreaNumber'], over['Target MW +']))
+              + ': its positive load goes to 0 and the rest is Unmet MW.')
+    return report
+
 # ------------------ Gen targets ------------------
 def capacity_share(target: float, cap: pd.Series) -> pd.Series:
     """Spreads target (>= 0) over units in proportion to cap (>= 0): the same fraction of cap on each, at most all of it."""
@@ -664,6 +695,7 @@ def build_targets(epc: dict[str, pd.DataFrame], case: dict[str, pd.DataFrame], s
     """
     Returns (targets {'Gen', 'Load'} for scale.iterate_to_gen_load_targets(), reports {'area_load', 'area_gen', ...}).
     reports['shortfall']: the `shortfall` sheet (shortfall()).
+    EPC gens with an ID in NETTED_GEN_IDS and no key in the PWB are taken off their area's load target (netted_gens()).
     reports['nonconforming']: ObjectIDs of the main island's non-conforming loads (flagged in either case; empty with
     SCALE_NONCONFORMING). They are out of the area totals, the balances and the make-up; those with a key in the EPC are
     target rows (Nonconforming True, Method 'EPC 1:1': the EPC's status and MW/Mvar), the rest are left as is.
@@ -682,8 +714,10 @@ def build_targets(epc: dict[str, pd.DataFrame], case: dict[str, pd.DataFrame], s
         epc['Gen'] = pwb_gen_types(epc['Gen'], case['Gen'])
     off = {t: scale.epc_off_island(epc[t], island_by_bus) for t in ('Gen', 'Load')}
     og, ol = epc['Gen'][off['Gen']], epc['Load'][off['Load']]
-    lu = og[is_load_unit(og) & closed(og) & ~og['BusNum'].isin(swing_buses)]     # Load units: load, -MW.
-    og = scalable_gens(og)
+    is_net = netted_gens(epc['Gen'], case['Gen'])
+    # Load units and netted gens: load, -MW (netted ones on a swing bus too, as loads there count).
+    lu = og[closed(og) & (is_net[og.index] | (is_load_unit(og) & ~og['BusNum'].isin(swing_buses)))]
+    og = scalable_gens(og[~is_net[og.index]])
     og = og[closed(og) & ~og['BusNum'].isin(swing_buses)]
     ol = ol[closed(ol)]
     if not SCALE_NONCONFORMING:
@@ -693,7 +727,8 @@ def build_targets(epc: dict[str, pd.DataFrame], case: dict[str, pd.DataFrame], s
     if off['Gen'].any() or off['Load'].any():
         print(f"EPC: {off['Gen'].sum()} gens ({og['MWSetPoint'].sum():.1f} MW) and {off['Load'].sum()} loads ({ol['SMW'].sum():.1f} MW) "
               f"on buses outside the seed's main island left out of the targets.")
-    epc = {t: epc[t][~off[t]] for t in ('Gen', 'Load')}
+    netted = epc['Gen'][is_net & ~off['Gen'] & closed(epc['Gen'])]
+    epc = {'Gen': epc['Gen'][~off['Gen'] & ~is_net], 'Load': epc['Load'][~off['Load']]}
     case_reason = {t: scale.island_reason(case[t], island_by_bus) for t in ('Gen', 'Load')}
     islanded = {t: case[t][case_reason[t] != ''].assign(ExclusionReason=case_reason[t]) for t in ('Gen', 'Load')}
     case = {t: case[t][case_reason[t] == ''] for t in ('Gen', 'Load')}
@@ -724,11 +759,11 @@ def build_targets(epc: dict[str, pd.DataFrame], case: dict[str, pd.DataFrame], s
         epc_nonc = epc_flagged | epc_load['ObjectID'].isin(nonc_ids)
     is_nonc = case_load['ObjectID'].isin(nonc_ids)
     case_nonc = case_load[is_nonc]
-    load, load_report = load_targets(_with_units(epc_load[~epc_nonc], lu_epc),
+    load, load_report = load_targets(_with_units(epc_load[~epc_nonc], pd.concat([lu_epc, netted])),
                                      _with_units(case_load[~is_nonc], lu_pwb), no_mvar=lu_pwb['ObjectID'])
     lu_scaled = load_unit_scaled(lu_pwb, load)
     load = load.drop(index=lu_pwb['ObjectID'])
-    load_report = _load_unit_report(load_report, c_lu, lu_rows, lu_scaled)
+    load_report = _load_unit_report(_netted_report(load_report, netted), c_lu, lu_rows, lu_scaled)
     # Those with a key in the EPC take its status and MW 1:1 (target rows), unless Open in both cases (nothing to
     # change); the rest keep their seed values.
     epc_status = case_nonc['ObjectID'].map(epc_load.set_index('ObjectID')['Status'])
@@ -996,6 +1031,8 @@ def _area_notes(out: pd.DataFrame, plan: pd.DataFrame, ledger: pd.Series) -> lis
             for what, mw, count in (('set to EPC', 'LU Set To EPC MW', 'LU Set To EPC Loads'), ('scaled with load', 'LU Scaled MW', 'LU Scaled Loads')):
                 if p.get(count, 0) and pd.notna(p.get(count)):
                     n.append(f'{label} {what}: {p[mw]:.1f} MW ({int(p[count])})')
+            if p.get('Netted Gens', 0) and pd.notna(p.get('Netted Gens')):
+                n.append(f"EPC gens ({'/'.join(sorted(NETTED_GEN_IDS))}) netted from load: {p['Netted Gen MW']:.1f} MW ({int(p['Netted Gens'])})")
         else:
             units = p.get('All Units MWMax', 0) or p.get('Seed Online', 0)
             if target != 0 and not units:

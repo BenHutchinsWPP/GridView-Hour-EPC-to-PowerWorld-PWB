@@ -52,6 +52,10 @@ manual_unit_types = ["DC"]              # Unit types never scaled, in either cas
 # Unit types which are load modelled as gens (MP: motors / pumps, MWSetPoint < 0). They are area load, not generation: those
 # whose key is in both cases are set to the EPC's status and MW; the rest are scaled with the area's load. [] = ordinary generation.
 load_unit_types = ["MP"]
+# EPC gens with one of these IDs are behind-the-meter distributed generation which the PWB has netted into its loads: their
+# MW is subtracted from their area's load target (MW only, not Mvar), and they are left out of the generation targets. One
+# whose key (bus & ID) is in the PWB too stays generation. [] = off: they count as ordinary generation.
+netted_gen_ids = ["DG"]
 # Non-conforming loads (load AGC = NO in PowerWorld, or flagged in the EPC): false = never scaled, and left out of both
 # cases' area load totals; those whose key is in the EPC take its status and MW/Mvar 1:1, the rest keep their seed values.
 # true = scaled like any other load.

@@ -38,14 +38,15 @@ SETTINGS = {
     'pw': {'mva_mismatch_threshold'},
     'prep': {'swing_mw_max', 'swing_mw_min', 'shunt_vlow', 'shunt_vhigh', 'shunt_max_iterations'},
     'topology': {'tap_threshold', 'unsupported_gv_branch_types'},
-    'area': {'commit', 'commit_max_cf', 'capacity_types', 'off_at_zero_types', 'manual_unit_types', 'load_unit_types', 'scale_nonconforming',
+    'area': {'commit', 'commit_max_cf', 'capacity_types', 'off_at_zero_types', 'manual_unit_types', 'load_unit_types', 'netted_gen_ids', 'scale_nonconforming',
              'loss_exponent', 'makeup', 'balance_tol_mw', 'balance_max_rounds', 'balance_trigger_mw',
              'balance_at_swing_limits', 'max_unknown_share', 'shortfall_report_mw', 'gen_types_from_pwb', 'gen_types', 'unit_gentype', 'fuel_gentype'},
     'scale': {'add_statcoms', 'drop_collapsed', 'exclude_vmin', 'exclude_vmax', 'statcom_vpu', 'statcom_vnom_min',
               'collapse_vpu', 'pvqv_dv_limit', 'initial_step', 'max_step', 'step_solves', 'final_max_rounds', 'max_workers'},
 }
-# Code letter sets / maps: compared against upper-cased codes.
-CODE_KEYS = {(area, 'UNIT_GENTYPE'), (area, 'FUEL_GENTYPE'), (area, 'MANUAL_UNIT_TYPES'), (area, 'LOAD_UNIT_TYPES')}
+# Code letter sets / maps, and gen IDs: compared against upper-cased codes.
+CODE_KEYS = {(area, 'UNIT_GENTYPE'), (area, 'FUEL_GENTYPE'), (area, 'MANUAL_UNIT_TYPES'), (area, 'LOAD_UNIT_TYPES'),
+             (area, 'NETTED_GEN_IDS')}
 FUEL = 'fuel'   # In [area.unit_gentype]: decide by the fuel type.
 
 def _check_type(fp: Path, what: str, default: Any, value: Any, allow_int: bool = False) -> None:

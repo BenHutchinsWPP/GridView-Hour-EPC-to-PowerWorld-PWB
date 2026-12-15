@@ -221,6 +221,60 @@ def test_load_units_off_leaves_motors_as_unknown_generation():
     assert plan.loc['Unknown', 'Target MW'] == -150.0 and plan.loc['Thermal', 'Target MW'] == 300      # m1 -120 + m3 -30.
     assert targets['Gen'].loc[['m1', 'm2'], 'Method'].tolist() == ['Key', 'Seed'] and targets['Load'].loc['l1', 'SMW_Target'] == 150.0
 
+def netted_cases():
+    """Area 1: 1000 MW of load, t1 600. The EPC also has d1 (DG, 300 MW of PV), d2 (DG, Open) and d3 (DG, 100 MW), none of them in the PWB."""
+    ld = loads([('l1', 1, 'Closed', 750.0, 0.0, 0.0, 75.0), ('l2', 1, 'Closed', 250.0, 0.0, 0.0, 25.0), ('l3', 2, 'Closed', 50.0, 0.0, 0.0, 5.0)])
+    t1 = ('t1', 1, '1', 'Closed', 'GT', 600.0, 900.0, 0.0)
+    epc_gen = gens([t1, ('d1', 1, 'DG', 'Closed', 'PV', 300.0, 400.0, 0.0), ('d2', 1, 'DG', 'Open', 'PV', 70.0, 400.0, 0.0),
+                    ('d3', 1, 'dg ', 'Closed', '', 100.0, 400.0, 0.0)]).assign(BusNum=[1, 11, 12, 13])
+    return {'Load': ld, 'Gen': epc_gen}, {'Load': ld.copy(), 'Gen': gens([t1, ('p1', 1, '1', 'Closed', 'PV', 10.0, 50.0, 0.0)])}
+
+def test_netted_gens_come_off_the_area_load_and_out_of_the_generation():
+    epc, case = netted_cases()
+    with saved_settings():
+        area.NETTED_GEN_IDS = {'DG'}
+        targets, reports = area.build_targets(epc, case, swing_buses=[11])      # A netted gen on the swing bus counts too.
+        row = area.areas(None, reports, targets).set_index(['AreaNumber', 'Group'])
+    # 1000 - 300 - 100 (d2 is Open): every load of area 1 at 60%, its Mvar and area 2 unchanged.
+    l = targets['Load']
+    assert np.allclose(l.loc[['l1', 'l2', 'l3'], 'SMW_Target'], [450.0, 150.0, 50.0]) and l['SMvar_Target'].tolist() == [75.0, 25.0, 5.0]
+    plan = reports['area_gen'].set_index('GenType')
+    assert plan['Target MW'].to_dict() == {'Solar': 0.0, 'Thermal': 600.0} and targets['Gen'].loc['t1', 'MWSetPoint_Target'] == 600
+    assert row.loc[(1, 'Load'), 'Target MW'] == 600 and row.loc[(1, 'Load'), 'Unmet MW'] == 0
+    assert 'EPC gens (DG) netted from load: 400.0 MW (2)' in str(row.loc[(1, 'Load'), 'Note']) and 'netted' not in str(row.loc[(2, 'Load'), 'Note'])
+
+def test_netted_gens_off_are_ordinary_generation():
+    epc, case = netted_cases()
+    targets, reports = area.build_targets(epc, case)
+    assert targets['Load'].loc['l1', 'SMW_Target'] == 750 and reports['area_gen'].set_index('GenType').loc['Solar', 'Target MW'] == 300
+
+def test_a_netted_id_whose_key_is_in_the_pwb_stays_generation():
+    epc, case = netted_cases()
+    case['Gen'] = pd.concat([case['Gen'], epc['Gen'][epc['Gen']['ObjectID'] == 'd1']], ignore_index=True)
+    with saved_settings():
+        area.NETTED_GEN_IDS = {'DG'}
+        targets, reports = area.build_targets(epc, case)
+    assert abs(targets['Load']['SMW_Target'].sum() - 950.0) < 1e-9         # Only d3's 100 MW.
+    assert reports['area_gen'].set_index('GenType').loc['Solar', 'Target MW'] == 300 and 'd1' in targets['Gen'].index
+
+def test_netted_gens_outside_the_main_island_are_left_out():
+    epc, case = netted_cases()
+    with saved_settings():
+        area.NETTED_GEN_IDS = {'DG'}
+        targets, reports = area.build_targets(epc, case, island_by_bus=pd.Series({1: 1, 11: 2}))
+    assert abs(targets['Load']['SMW_Target'].sum() - 950.0) < 1e-9 and reports['islanded_epc'].to_dict() == {(1, 'Load'): -300.0}
+
+def test_netted_gens_over_the_area_load_take_it_to_0_and_warn():
+    epc, case = netted_cases()
+    epc['Gen'].loc[epc['Gen']['ObjectID'] == 'd1', 'MWSetPoint'] = 1100.0
+    buf = io.StringIO()
+    with saved_settings(), contextlib.redirect_stdout(buf):
+        area.NETTED_GEN_IDS = {'DG'}
+        targets, reports = area.build_targets(epc, case)
+    assert targets['Load'].loc[['l1', 'l2'], 'SMW_Target'].tolist() == [0.0, 0.0]
+    assert reports['area_load'].set_index('AreaNumber').loc[1, 'Unmet MW'] == -200.0
+    assert 'WARNING: netted gens exceed the load of area(s) 1 (by 200 MW)' in buf.getvalue(), buf.getvalue()
+
 def test_a_keyed_motor_on_the_slack_bus_still_counts_for_the_swing():
     case = gens([('s1', 1, '1', 'Closed', 'GT', 300.0, 500.0, 0.0), ('m1', 1, '2', 'Closed', 'MP', -80.0, 0.0, -200.0)]).assign(BusNum=9, MW=[300.0, -80.0])
     epc = gens([('s1', 1, '1', 'Closed', 'GT', 250.0, 500.0, 0.0), ('m1', 1, '2', 'Closed', 'MP', -150.0, 0.0, -200.0)]).assign(BusNum=9)
