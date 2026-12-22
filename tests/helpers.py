@@ -266,13 +266,18 @@ def seed_files(folder: Path, mode: str = 'area', **changes) -> seed.SeedSettings
     run: dict[str, Any] = {**settings.RUN_DEFAULTS, 'mode': mode, **changes}
     return seed.SeedSettings(**{k: run[k] for k in seed.RUN_KEYS}, **dirs)
 
-def load_step_02(folder: Path, mode: str) -> Any:
-    """A fresh pcm_to_pf.py, pointed at `folder`. SimAuto isn't connected: no win32com needed."""
+def load_step_02_module() -> Any:
+    """A fresh pcm_to_pf.py, with the settings it loads applied to the modules."""
     spec = importlib.util.spec_from_file_location('step_02', Path(__file__).resolve().parents[1] / 'pcm_to_pf.py')
     assert spec is not None and spec.loader is not None
     step: Any = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(step)
+    return step
+
+def load_step_02(folder: Path, mode: str) -> Any:
+    """A fresh pcm_to_pf.py, pointed at `folder`. SimAuto isn't connected: no win32com needed."""
     saved = module_settings()
-    spec.loader.exec_module(step)           # Loads settings.toml: the owner's choices must not reach the tests.
+    step = load_step_02_module()            # Loads settings.toml: the owner's choices must not reach the tests.
     restore_settings(saved)
     step.run = dict(settings.RUN_DEFAULTS, mode=mode)
     _, gv_fp, out_fp = hour_files(folder, mode)

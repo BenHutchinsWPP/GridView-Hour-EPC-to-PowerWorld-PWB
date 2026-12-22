@@ -1,12 +1,13 @@
 """
 Tests for seed.py (step 01), hour.py (scale_hour) and pcm_to_pf.py: merge, main, workers, progress and Prepared_Settings. Needs no PowerWorld.
-    python tests/test_steps.py      (all tests: python tests/run.py [name part])
+    python tests/run.py [name part]
 """
 import contextlib
 import importlib.util
 import io
 import json
 import multiprocessing
+import os
 import shutil
 import sys
 import tempfile
@@ -15,8 +16,12 @@ from pathlib import Path
 from typing import Any
 import numpy as np
 import pandas as pd
-from helpers import cell, FakeSimAuto, SwingSimAuto, gens, hour_files, load_step_02, loads, module_settings, restore_settings, saved_settings, seed_files, swing_case
+from helpers import cell, FakeSimAuto, SwingSimAuto, gens, hour_files, load_step_02, load_step_02_module, loads, module_settings, restore_settings, saved_settings, seed_files, swing_case
 from Scripts import hour, parallel, pw, prep, scale, seed, balance, hour_log, topology, case_tables, area_gen
+
+def saved_name(fp):
+    """The name a case being saved ends up under (pw.save_case() renames it)."""
+    return Path(fp).name.replace('.tmp.pwb', '.pwb')
 
 class CaseSimAuto(SwingSimAuto):
     """SwingSimAuto which also opens and saves cases: `cases` maps a file name to its (gen, load) tables."""
@@ -31,7 +36,7 @@ class CaseSimAuto(SwingSimAuto):
         return ('',)
 
     def SaveCase(self, fp, case_format, overwrite):
-        self.saved[Path(fp).name] = {'Gen': self.table('Gen').set_index('ObjectID'), 'Load': self.table('Load').set_index('ObjectID')}
+        self.saved[saved_name(fp)] = {'Gen': self.table('Gen').set_index('ObjectID'), 'Load': self.table('Load').set_index('ObjectID')}
         Path(fp).write_text('')
         return ('',)
 
@@ -958,9 +963,9 @@ class TopoSimAuto(CaseSimAuto):
 
     def SaveCase(self, fp, case_format, overwrite):
         result = super().SaveCase(fp, case_format, overwrite)
-        self.saved[Path(fp).name].update(Branch=dict(self.branch), Created=list(self.created))
-        self.cases[Path(fp).name] = self.base['Gen'], self.table('Load')
-        self.branches[Path(fp).name] = dict(self.branch)
+        self.saved[saved_name(fp)].update(Branch=dict(self.branch), Created=list(self.created))
+        self.cases[saved_name(fp)] = self.base['Gen'], self.table('Load')
+        self.branches[saved_name(fp)] = dict(self.branch)
         return result
 
     def GetParametersMultipleElementRect(self, table, fields, filter_group):
@@ -1031,8 +1036,56 @@ def test_step_01_topology_mode_stops_at_an_unsolved_seed_and_or_one_unsolved_by_
         for name, f in real.items():
             setattr(topology, name, f)
 
-if __name__ == '__main__':
-    tests = [f for name, f in dict(globals()).items() if name.startswith('test_')]
-    for test in tests:
-        test()
-    print(f'{len(tests)} tests passed.')
+def test_workers_read_the_settings_the_run_started_with():
+    with saved_settings(), tempfile.TemporaryDirectory() as d:
+        step = load_step_02(Path(d), 'area')
+        (step.gv_dir / 'h2.epc').write_text('')
+        step.settings_text = '[area]\ncommit_max_cf = 0.5\n'       # What the run read; settings.toml says otherwise by now.
+        seen = []
+        def one_worker(*args):
+            with saved_settings():
+                load_step_02_module()       # As a spawned worker re-imports it.
+                seen.append(area_gen.COMMIT_MAX_CF)
+        real, parallel.scale_hours = parallel.scale_hours, one_worker
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                step.scale_hours(2)
+        finally:
+            parallel.scale_hours = real
+        assert seen == [0.5] and step.SETTINGS_ENV not in os.environ, seen
+
+def test_merge_keeps_ids_as_text():
+    with saved_settings(), tempfile.TemporaryDirectory() as d:
+        step = load_step_02(Path(d), 'topology')
+        only = pd.DataFrame([['Gen', 'g1', 5, 'b', '01', 3.0], ['Load', 'l1', 6, 'b', 'NA', 4.0]], columns=topology.EPC_ONLY_COLUMNS)
+        pw.write_excel(step.out_dir / 'h1_Log.xlsx', {'epc_only': only, 'runs': pd.DataFrame({'Run': ['main'], 'Swing MW After': [1.0]})})
+        with contextlib.redirect_stdout(io.StringIO()):
+            merged = pd.read_excel(step.merge(step.out_dir), sheet_name='epc_only', dtype=object, keep_default_na=False)
+    assert merged['ID'].tolist() == ['01', 'NA'] and merged['MW'].tolist() == [3, 4], merged
+
+def test_save_case_never_leaves_half_a_case_under_its_name():
+    class Saver(FakeSimAuto):
+        dies = False
+        def SaveCase(self, fp, case_format, overwrite):
+            Path(fp).write_text('half' if self.dies else 'whole')
+            return ('died',) if self.dies else ('',)
+    with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out:
+        fp, sa, real = Path(d) / 'h1.pwb', Saver(), os.replace
+        sa.dies = True
+        try:
+            pw.save_case(sa, fp)
+            raise AssertionError('no error')
+        except pw.SimAutoError:
+            assert not fp.exists()
+        sa.dies = False
+        pw.save_case(sa, fp)
+        assert [f.name for f in Path(d).iterdir()] == ['h1.pwb'] and fp.read_text() == 'whole'
+        fp.unlink()
+        def locked(*args):
+            raise PermissionError('in use')
+        os.replace = locked
+        try:
+            pw.save_case(sa, fp)            # The rename fails: saved under its own name instead.
+        finally:
+            os.replace = real
+        assert fp.read_text() == 'whole' and 'could not rename' in out.getvalue()

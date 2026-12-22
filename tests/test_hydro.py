@@ -1,6 +1,6 @@
 """
 Tests for Scripts/hydro.py: the priority file, the unit choice and the packing inside the area plan. Needs no PowerWorld.
-    python tests/test_hydro.py      (all tests: python tests/run.py hydro)
+    python tests/run.py hydro
 """
 import contextlib
 import io
@@ -208,9 +208,3 @@ def test_hydro_file_is_checked_before_any_hour():
                 assert words in str(e), str(e)
         hydro.MODE = 'off'                                  # Off: the file isn't read.
         step.check_inputs()
-
-if __name__ == '__main__':
-    for name, f in list(globals().items()):
-        if name.startswith('test_'):
-            f()
-    print('ok')

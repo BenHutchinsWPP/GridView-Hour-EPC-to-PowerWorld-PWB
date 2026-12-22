@@ -28,14 +28,15 @@ def home(section: str, key: str) -> ModuleType:
     """The module holding a setting's constant."""
     return HOMES.get((section, key), MODULES[section])
 
+# Every default, here and in the modules, is the shipped settings.toml's value (tested).
 RUN_DEFAULTS = {
     'mode': 'area',                         # 'area' or 'topology'
-    'case_format': 'PWB23',
-    'create_giant_swing': True,
+    'case_format': 'PWB24',
+    'create_giant_swing': False,
     'swing_bus': 'slack',                   # 'slack', 'max_fault_duty', or a bus number
     'adjust_seed_shunts': True,
     'gen_terminal_voltage_control': True,
-    'compute_pvqv': True,
+    'compute_pvqv': False,
     'pretest_gens': False,
     'use_pvqv': False,
     'balance_swing': True,

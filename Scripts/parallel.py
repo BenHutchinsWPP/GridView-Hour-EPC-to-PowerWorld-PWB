@@ -63,7 +63,7 @@ def hour_progress(console_fp: Path) -> tuple[int, str]:
 def scale_hours(todo: list[tuple[Path, Path]], workers: int, s: hour.HourSettings, out_dir: Path) -> None:
     """
     Scales every (EPC, output PWB) of todo; the consoles go to out_dir.
-    settings.toml must not change meanwhile: s is fixed now, but each process reads the modules' settings as it starts.
+    Each process reads the modules' settings as it starts, from the copy pcm_to_pf.py made (Settings_Used.toml).
     Each hour in a process of its own (spawn, as on Windows: it re-imports pcm_to_pf.py) with its own PowerWorld, at most
     `workers` at once. A process which dies (e.g. PowerWorld takes it down) costs only its own hour. A progress bar
     (tqdm) counts 100 per hour, moving with each running hour's main scaling, and shows what each is doing.

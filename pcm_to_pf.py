@@ -14,6 +14,7 @@ load to its own EPC value (topology.build_targets()).
 import argparse
 from collections.abc import Sequence
 import gc
+import os
 from pathlib import Path
 import time
 import traceback
@@ -24,8 +25,12 @@ from Scripts import hour, hour_log, hydro, parallel, pw, seed, settings
 cur_dir = Path(__file__).parent
 
 # At import, not under __main__: the worker processes (pretest_gens, workers > 1) re-import this module, and need the
-# settings too.
-run = settings.load()
+# settings too. SETTINGS_ENV points the hours' processes at the copy scale_hours() made, so editing settings.toml meanwhile
+# doesn't change them.
+SETTINGS_ENV = 'PCM_TO_PF_SETTINGS'
+settings_fp = Path(os.environ.get(SETTINGS_ENV, settings.DEFAULT_FP))
+settings_text = settings_fp.read_text(encoding='utf-8')
+run = settings.load(settings_fp)
 
 # ------------------ Folders ------------------
 seed_dir = cur_dir / 'Seed'                 # Step 01 input: the first PWB in it.
@@ -111,7 +116,13 @@ def scale_hours(workers: int = 1) -> None:
             print(f'WARNING: could not delete the old {log_fp.name} (open in Excel?): {e!r}. If this hour fails, step 03 still merges it.')
     workers = min(workers, len(todo))
     if workers > 1:
-        return parallel.scale_hours(todo, workers, hour_settings(), out_dir)
+        used_fp = out_dir / 'Settings_Used.toml'
+        used_fp.write_text(settings_text, encoding='utf-8')
+        os.environ[SETTINGS_ENV] = str(used_fp.resolve())
+        try:
+            return parallel.scale_hours(todo, workers, hour_settings(), out_dir)
+        finally:
+            del os.environ[SETTINGS_ENV]
     SimAuto: pw.SimAutoApi | None = pw.connect()
     for n, (gv_fp, out_fp) in enumerate(todo, 1):
         print(f'=== {gv_fp.name} ({n} of {len(todo)}) ===')
@@ -148,7 +159,9 @@ def merge(out_dir: Path = out_dir) -> Path:
     for file in files:
         hour = file.stem[:-len('_Log')]
         try:
-            sheets = pd.read_excel(file, sheet_name=None)
+            # As stored: pandas would otherwise read ID '01' as 1 and 'NA' as blank.
+            sheets = {name: df.infer_objects() for name, df in
+                      pd.read_excel(file, sheet_name=None, dtype=object, keep_default_na=False, na_values=['']).items()}
             row = hour_log.hour_row(hour, sheets)
         except Exception as e:      # One damaged log mustn't cost the other hours.
             print(f'WARNING: could not read {file.name}: {e!r}. Merging without it.')

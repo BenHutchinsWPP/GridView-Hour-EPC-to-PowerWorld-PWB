@@ -31,3 +31,4 @@ Prepared/*.json
 # docs/ is matched by *.doc* above.
 !docs/
 Output/*.txt
+Output/*.toml

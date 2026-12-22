@@ -255,7 +255,7 @@ def warn_load_unit_limits(rows: pd.DataFrame) -> None:
 # EPC gens with one of these IDs stand for behind-the-meter distributed generation, which the PWB has no gens for: its
 # loads are already net of it. Their MW comes off their area's load target (netted_gens()) instead of being generation.
 # Compared upper-cased and stripped. Empty = off: they are ordinary gens, matched by area & GenType.
-NETTED_GEN_IDS: set[str] = set()
+NETTED_GEN_IDS: set[str] = {'DG'}
 
 def netted_gens(epc_gen: pd.DataFrame, case_gen: pd.DataFrame) -> pd.Series:
     """

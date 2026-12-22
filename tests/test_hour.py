@@ -1,7 +1,7 @@
 """
 Tests for one area-mode hour under the shipped settings.toml values (copied here as text), and for the hour rules in
 scale_hour which nothing else pinned: its log, load check, final balance, case format, pvqv and gen pretest. Needs no PowerWorld.
-    python tests/test_hour.py      (all tests: python tests/run.py [name part])
+    python tests/run.py [name part]
 """
 import contextlib
 import dataclasses
@@ -192,7 +192,7 @@ def test_step_02_hands_pvqv_to_the_main_scaling_only():
         return real(SimAuto, targets, None, *args, **kwargs)
     def prepare(s):
         s.pvqv_fp.write_text('Number\n1\n')
-    run_hour(prepare, [(scale, 'iterate_to_gen_load_targets', spy)], use_pvqv=True)
+    run_hour(prepare, [(scale, 'iterate_to_gen_load_targets', spy), (balance, 'BALANCE_TOL_MW', 1.0)], use_pvqv=True)
     assert given[0] and len(given) >= 2 and not any(given[1:]), given      # The later ones are corrections.
 
 def test_step_02_excludes_gens_that_fail_their_pretest():
@@ -250,9 +250,3 @@ def test_load_and_gen_cut_off_while_scaling_are_not_final_mw():
     assert {'h1', 'n1', 'l2'} <= set(ex.index) and ex.loc['l2', 'Reason'] == 'cut off from the main island (Island 4, not the main island)', ex
     assert ex.loc['n1', 'BusNum'] == 11 and ex.loc['l2', 'Final MW'] == 0.0 and ex.loc['l2', 'Final Status'] == 'Closed', ex
     assert 'cut off' not in str(ex['Reason'].get('i1', '')), ex        # Turned off before scaling: accounted for already.
-
-if __name__ == '__main__':
-    tests = [f for name, f in dict(globals()).items() if name.startswith('test_')]
-    for test in tests:
-        test()
-    print(f'{len(tests)} tests passed.')

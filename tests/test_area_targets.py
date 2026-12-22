@@ -1,6 +1,6 @@
 """
 Tests for area.py targets, plan, commit, dispatch, key basis and non-conforming loads. Needs no PowerWorld.
-    python tests/test_area_targets.py      (all tests: python tests/run.py [name part])
+    python tests/run.py [name part]
 """
 import contextlib
 import io
@@ -245,7 +245,9 @@ def test_netted_gens_come_off_the_area_load_and_out_of_the_generation():
 
 def test_netted_gens_off_are_ordinary_generation():
     epc, case = netted_cases()
-    targets, reports = area.build_targets(epc, case)
+    with saved_settings():
+        area_load.NETTED_GEN_IDS = set()
+        targets, reports = area.build_targets(epc, case)
     assert targets['Load'].loc['l1', 'SMW_Target'] == 750 and reports['area_gen'].set_index('GenType').loc['Solar', 'Target MW'] == 300
 
 def test_a_netted_id_whose_key_is_in_the_pwb_stays_generation():
@@ -402,6 +404,18 @@ def test_key_basis_at_mwmax_commits_more_units():
     assert df['MWSetPoint_Target'].to_dict() == {'g1': 100.0, 'g2': 100.0, 'g3': 200.0, 'sc': 0.0}
     assert df.loc['g2', 'Status_Target'] == 'Closed' and report['Unmet MW'].abs().max() < 1e-9
 
+def test_a_unit_online_at_0_mw_takes_what_a_full_one_cannot():
+    # g1 is full at 300 of the 500 MW. g2 has room, whether the seed has it Open or Closed at 0 MW.
+    epc = gens([('g1', 1, '1', 'Closed', 'GT', 300.0, 300.0, 0.0), ('e1', 1, '9', 'Closed', 'GT', 200.0, 200.0, 0.0)])
+    for status in ('Open', 'Closed'):
+        case = gens([('g1', 1, '1', 'Closed', 'GT', 250.0, 300.0, 0.0), ('g2', 1, '2', status, 'GT', 0.0, 800.0, 0.0)])
+        df, report = area_gen.gen_targets(epc, case)
+        assert df['MWSetPoint_Target'].to_dict() == {'g1': 300.0, 'g2': 200.0} and report['Unmet MW'].abs().max() < 1e-9, status
+    # And for another GenType of its area: 200 MW of EPC wind, no PWB wind, the thermal online at 0 MW beside a full one.
+    epc = gens([('g1', 1, '1', 'Closed', 'GT', 300.0, 300.0, 0.0), ('w1', 1, '9', 'Closed', 'WT', 200.0, 200.0, 0.0)])
+    df, _ = area_gen.gen_targets(epc, case)
+    assert df['MWSetPoint_Target'].to_dict() == {'g1': 300.0, 'g2': 200.0}
+
 def test_key_basis_matched_unit_offline_in_epc():
     # g1 is Open in the EPC: with commit it goes offline, and g2 (seed) carries the target.
     case = gens([('g1', 1, '1', 'Closed', 'GT', 50.0, 100.0, 0.0), ('g2', 1, '2', 'Closed', 'GT', 50.0, 100.0, 0.0)])
@@ -436,11 +450,11 @@ def test_commitment_headroom_and_capacity_types():
                  ('w1', 1, '3', 'Closed', 'WT', 0.0, 50.0, 0.0), ('w2', 1, '4', 'Open', 'WT', 0.0, 50.0, 0.0),
                  ('h1', 1, '5', 'Open', 'HY', 0.0, 100.0, 0.0), ('h2', 1, '6', 'Closed', 'HY', 0.0, 300.0, 0.0),
                  ('s1', 1, '7', 'Closed', 'PV', 3.0, 50.0, 0.0), ('s2', 1, '8', 'Open', 'PV', 0.0, 50.0, 0.0)])
-    epc = gens([('e1', 1, '1', 'Closed', 'GT', 280.0, 300.0, 0.0), ('e2', 1, '2', 'Closed', 'WT', 10.0, 100.0, 0.0),
+    epc = gens([('e1', 1, '1', 'Closed', 'GT', 290.0, 300.0, 0.0), ('e2', 1, '2', 'Closed', 'WT', 10.0, 100.0, 0.0),
                 ('e3', 1, '3', 'Closed', 'HY', 40.0, 100.0, 0.0)])
     df, _ = area_gen.gen_targets(epc, case)
     st = df['Status_Target'].to_dict()
-    assert st['t1'] == 'Closed' and st['t2'] == 'Closed'   # 280 MW is over 0.9 of the 300 MW unit: both stay on.
+    assert st['t1'] == 'Closed' and st['t2'] == 'Closed'   # 290 MW is over 0.94 of the 300 MW unit: both stay on.
     assert st['w1'] == 'Closed' and st['w2'] == 'Closed'   # Wind: all units on, even for 10 MW.
     assert df.loc[['w1', 'w2'], 'MWSetPoint_Target'].tolist() == [5.0, 5.0]
     assert 'h1' not in st and df.loc['h2', 'MWSetPoint_Target'] == 40.0  # Hydro (a match type): committed like Thermal.
@@ -573,7 +587,7 @@ def test_target_zero_takes_every_committed_unit_offline():
 def test_decommit_skips_a_unit_which_cannot_go_and_tries_the_next():
     # Need 520 MW. A (500) is first in line (offline in the EPC) but removing it leaves 100. B (50) can go; C can't.
     rows = gens([('A', 1, '1', 'Closed', 'GT', 1.0, 500.0, 0.0), ('B', 1, '2', 'Closed', 'GT', 1.0, 50.0, 0.0), ('C', 1, '3', 'Closed', 'GT', 1.0, 50.0, 0.0)])
-    assert area_gen.commit(rows, 468.0, 'Thermal', {'B', 'C'}).tolist() == [True, False, True]
+    assert area_gen.commit(rows, 520.0 * area_gen.COMMIT_MAX_CF, 'Thermal', {'B', 'C'}).tolist() == [True, False, True]
 
 def test_epc_units_on_islanded_seed_buses_are_left_out_of_the_targets():
     # (a) EPC hydro e2 and EPC load e2 on bus 2 (island 2) are out of Target MW and the Note says so; (c) bus 4 has a blank
@@ -868,9 +882,3 @@ def test_a_non_conforming_load_only_in_the_epc_is_noted_as_not_served():
     assert 'non-conforming only in the EPC, not served: 200.0 MW (1 load)' in row['Note'] and 'unexplained' not in row['Note'], row['Note']
     assert 'not served: 5.0 MW' in str(sheet.loc[(2, 'Load'), 'Note'])     # An area with no other load gets a row for it.
     assert '2 non-conforming EPC loads (205.0 MW) are not in the PWB' in out.getvalue(), out.getvalue()
-
-if __name__ == '__main__':
-    tests = [f for name, f in dict(globals()).items() if name.startswith('test_')]
-    for test in tests:
-        test()
-    print(f'{len(tests)} tests passed.')

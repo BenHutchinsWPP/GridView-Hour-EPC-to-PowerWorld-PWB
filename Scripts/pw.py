@@ -218,9 +218,17 @@ def open_case(SimAuto: SimAutoApi, fp: str | Path) -> None:
         print(f'Opened: {str(fp)}')
 
 def save_case(SimAuto: SimAutoApi, fp: str | Path, case_format: str = 'PWB22') -> None:
+    """Saved beside fp and renamed, so a crash meanwhile never leaves half a case under its name (step 02 skips an hour which has one)."""
     if not Path(fp).parent.exists():
         raise FileNotFoundError(Path(fp).parent)
-    chk(SimAuto.SaveCase(str(fp), case_format, True), f'SaveCase {fp}')
+    fp = Path(fp)
+    tmp_fp = fp.with_name(fp.stem + '.tmp.pwb')
+    chk(SimAuto.SaveCase(str(tmp_fp), case_format, True), f'SaveCase {tmp_fp}')
+    try:
+        os.replace(tmp_fp, fp)
+    except OSError as e:        # e.g. still held open (Windows): never lose a solved case over its name.
+        print(f'WARNING: could not rename {tmp_fp.name}: {e!r}. Saving to {fp.name} directly.')
+        chk(SimAuto.SaveCase(str(fp), case_format, True), f'SaveCase {fp}')
     print(f'Saved: {str(fp)}')
 
 def solve(SimAuto: SimAutoApi) -> bool:

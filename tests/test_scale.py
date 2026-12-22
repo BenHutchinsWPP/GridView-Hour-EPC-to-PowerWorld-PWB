@@ -1,6 +1,6 @@
 """
 Tests for Scripts/scale.py (the scaling engine). Needs no PowerWorld.
-    python tests/test_scale.py      (all tests: python tests/run.py [name part])
+    python tests/run.py [name part]
 """
 import contextlib
 import io
@@ -241,6 +241,7 @@ def test_exceptions_and_runs_sheets_have_fixed_columns_and_one_row_per_element_a
 
 def test_exceptions_join_reasons_from_main_and_a_balance_and_name_the_balance():
     sa, targets, runs = exceptions_run()
+    runs = [r for r in runs if r.name == 'main' or r.moved is not None]      # Not the last round's 'no room left' row.
     bal = runs[-1].moved
     assert bal is not None
     bal['Gen'].loc['g3', 'ExclusionReason'] = 'Voltage'         # Pretend the last balance excluded g3 too (and g1 for the first time).
@@ -397,9 +398,3 @@ def test_a_final_balance_out_of_rounds_makes_the_hour_check():
         runs = balance.balance_swing(SwingSimAuto(gen, load.assign(SMW=400.0)), None)
     assert [(r.name, r.note) for r in runs] == [('balance1', 'stopped at max rounds')]
     assert hour_log.hour_row('h', {'runs': hour_log.runs_sheet([scale.Run('main'), *runs])})['Status'] == 'check'
-
-if __name__ == '__main__':
-    tests = [f for name, f in dict(globals()).items() if name.startswith('test_')]
-    for test in tests:
-        test()
-    print(f'{len(tests)} tests passed.')

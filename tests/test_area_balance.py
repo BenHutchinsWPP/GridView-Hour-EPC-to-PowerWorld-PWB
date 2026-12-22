@@ -1,6 +1,6 @@
 """
 Tests for swing.py and balance.py (swing balances, midrun, make-up, final balance) and the areas ledger. Needs no PowerWorld.
-    python tests/test_area_balance.py      (all tests: python tests/run.py [name part])
+    python tests/run.py [name part]
 """
 import contextlib
 import io
@@ -691,8 +691,12 @@ def test_final_balance_failing_inside_its_scaling_keeps_one_row():
     assert [r.name for r in runs] == ['balance1'] and "failed: RuntimeError('inside')" in runs[0].note
     assert runs[0].before is not None and pd.notna(runs[0].after)
 
-if __name__ == '__main__':
-    tests = [f for name, f in dict(globals()).items() if name.startswith('test_')]
-    for test in tests:
-        test()
-    print(f'{len(tests)} tests passed.')
+def test_final_balance_stops_once_the_gens_are_full():
+    gen, load = swing_case()
+    gen['MWMax'] = [2e4, 150.0, 150.0]
+    sa = SwingSimAuto(gen, load)
+    sa.base['Load'].loc[3, 'SMW'] = 900.0                       # Swing at +700 MW, and the gens can take 100.
+    with contextlib.redirect_stdout(io.StringIO()):
+        runs = balance.balance_swing(sa, None)
+    assert [r.name for r in runs] == ['balance1', 'balance2'] and abs(runs[-1].after - 600.0) < 1.0, runs
+    assert runs[-1].note.startswith('stopped') and hour_log.hour_row('h', {'runs': hour_log.runs_sheet([scale.Run('main'), *runs])})['Status'] == 'check'

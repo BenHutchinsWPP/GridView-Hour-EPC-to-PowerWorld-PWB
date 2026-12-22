@@ -10,7 +10,7 @@ import pandas as pd
 from . import area_gen, case_tables, islands, pw, scale
 from .swing import SWING_ID, limits, slack_buses, swing_goal, swing_mw, swing_units
 
-BALANCE_TOL_MW = 1.0        # Stop balancing once the swing is within this of 0 MW...
+BALANCE_TOL_MW = 25.0       # Stop balancing once the swing is within this of 0 MW...
 BALANCE_MAX_ROUNDS = 10     # ...or after this many rounds (losses move with each round, so it takes a few).
 # While scaling (midrun_balancer()), balance once the swing goes outside its band:
 BALANCE_TRIGGER_MW = 1000.0         # further than this from 0 MW (0: not used)...
@@ -184,7 +184,7 @@ def balance_swing(SimAuto: pw.SimAutoApi, epc: pd.DataFrame | None, scaled: dict
     return runs
 
 def _balance_round(SimAuto: pw.SimAutoApi, i: int, slack: Collection[int], epc: pd.DataFrame | None, scaled: dict[str, pd.DataFrame] | None, runs: list[scale.Run]) -> bool:
-    """One balance_swing() round; False once the swing is at its goal or the round's scaling stopped."""
+    """One balance_swing() round; False once the swing is at its goal, the gens can take no more, or the round's scaling stopped."""
     final = case_tables.read_case(SimAuto)
     swing, swing_buses = swing_mw(final['Gen'], slack)
     lo, hi = swing_goal(final['Gen'], slack, epc)
@@ -194,6 +194,10 @@ def _balance_round(SimAuto: pw.SimAutoApi, i: int, slack: Collection[int], epc: 
     m = min(BALANCE_TOL_MW, (hi - lo) / 2)
     aim = float(np.clip(swing, lo + m, hi - m))
     targets = balance_targets(final, swing - aim, swing_buses, balance_skips(SimAuto, final, scaled))
+    planned = (targets['Gen']['MWSetPoint_Target'] - targets['Gen']['MWSetPoint']).sum()
+    if abs(planned) < 0.01 * abs(swing - aim):      # More rounds would only solve the same case again.
+        runs.append(scale.Run(f'balance{i + 1}', before=swing, note='stopped: the gens have no room left to take the swing\'s MW'))
+        return False
     run = scale.Run(f'balance{i + 1}', moved=targets, before=swing, ledger='Balance MW')
     runs.append(run)
     return run_correction(SimAuto, run, f'Final balance {i + 1}')

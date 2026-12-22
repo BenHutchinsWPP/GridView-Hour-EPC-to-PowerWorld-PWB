@@ -92,7 +92,7 @@ OFF_AT_ZERO_TYPES = {'Wind', 'Solar', 'Battery Storage'}
 # online MWMax and no more units are online than that needs. Units online in the EPC (same key) are preferred:
 # scaling up brings on offline units which are online in the EPC first, then the biggest;
 # scaling down takes off online units which are offline in the EPC first, then the smallest.
-COMMIT_MAX_CF = 0.9
+COMMIT_MAX_CF = 0.94
 # Warn when a group is scaled below this fraction of its basis: its units stay online at low output (maybe under MWMin).
 LOW_FACTOR_WARNING = 0.3
 
@@ -138,7 +138,7 @@ def dispatch_bucket(rows: pd.DataFrame, target: float, gen_type: str, epc_online
     """
     (Status_Target, MWSetPoint_Target, method) of one (area, GenType) bucket's units, from their basis (gen_targets()).
     'Scaled': the online units' basis MW is scaled by one factor to the target, capped at MWMax (the rest spread over
-    the others). Any MW still left brings offline units online by commit() and shares it over them by capacity.
+    the others). Any MW still left goes onto units at 0 MW, offline or online, picked by commit() and shared by capacity.
     'Capacity': CAPACITY_TYPES always (their basis is ignored); other types only when there is nothing to scale (target
     0, or no online basis MW in the target's direction). Units are committed by commit() and share the target in
     proportion to MWMax (|MWMin| for a negative target), following each GenType's dispatch rules.
@@ -163,7 +163,7 @@ def dispatch_bucket(rows: pd.DataFrame, target: float, gen_type: str, epc_online
         mw = against + sign * pd.Series(fill, index=rows.index)
         left = want - (mw - against).abs().sum()
         if left > 1e-6 and COMMIT:
-            off = rows[status != 'Closed']
+            off = rows[(status != 'Closed') | (basis == 0)]       # One online at 0 MW has room too, and took no share above.
             extra = commit(off.assign(Status='Open'), sign * left, gen_type, epc_online)
             extra = extra[extra].index
             mw[extra] = sign * capacity_share(left, cap[extra])
@@ -229,7 +229,7 @@ def gen_targets(epc_gen: pd.DataFrame, case_gen: pd.DataFrame,
     if MAKEUP:
         # What a bucket's own units can't take (no PWB units, or capped at MWMax) goes onto the area's other GenTypes:
         # first their online units, in proportion to MW; then, for what is still left going up, the other buckets with
-        # offline units are re-dispatched with a bigger target, so commit() brings units online by the usual rules.
+        # units offline or at 0 MW are re-dispatched with a bigger target, so commit() picks units by the usual rules.
         unmet = tgt.sub(own, fill_value=0.0)
         unmet = unmet[unmet.abs() >= 1e-6]
         on = df[(df['Status_Target'] == 'Closed') & (df['MWSetPoint_Target'] > 0)]
@@ -242,7 +242,8 @@ def gen_targets(epc_gen: pd.DataFrame, case_gen: pd.DataFrame,
         for a, mw_left in left[left > 1e-6].items():
             short = set(unmet[unmet > 0].xs(a, level='AreaNumber').index) if a in unmet.index.get_level_values(0) else set()
             rows_a = df[(df['AreaNumber'] == a) & ~df['GenType'].isin(short)]
-            off_cap = rows_a['MWMax'].where(rows_a['Status_Target'] != 'Closed', 0.0).clip(lower=0).groupby(rows_a['GenType']).sum()
+            idle = (rows_a['Status_Target'] != 'Closed') | (rows_a['MWSetPoint_Target'] == 0)
+            off_cap = rows_a['MWMax'].where(idle, 0.0).clip(lower=0).groupby(rows_a['GenType']).sum()
             off_cap = off_cap[(off_cap > 0) & ~off_cap.index.isin(CAPACITY_TYPES)]    # Not CAPACITY_TYPES: commit() would bring every unit online.
             for g, c in off_cap.items():
                 rows = rows_a[rows_a['GenType'] == g]

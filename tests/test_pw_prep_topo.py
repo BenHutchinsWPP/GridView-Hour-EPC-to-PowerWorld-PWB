@@ -1,6 +1,6 @@
 """
 Tests for pw.py, prep.py, topology.py and settings.py. Needs no PowerWorld.
-    python tests/test_pw_prep_topo.py      (all tests: python tests/run.py [name part])
+    python tests/run.py [name part]
 """
 import contextlib
 import io
@@ -550,8 +550,18 @@ def test_main_island_buses_leaves_out_other_and_blank_islands():
     sa.islands = {2: '2', 3: ''}
     assert islands.main_island_buses(sa) == {1, 4}
 
-if __name__ == '__main__':
-    tests = [f for name, f in dict(globals()).items() if name.startswith('test_')]
-    for test in tests:
-        test()
-    print(f'{len(tests)} tests passed.')
+def test_code_defaults_are_the_shipped_settings():
+    """Against the committed settings.toml, not the owner's edits to it. Skipped without git."""
+    import subprocess
+    import tomllib
+    try:
+        text = subprocess.run(['git', 'show', 'HEAD:settings.toml'], cwd=Path(__file__).resolve().parents[1], capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return
+    data = tomllib.loads(text.decode('utf-8'))
+    plain = lambda v: sorted(v) if isinstance(v, (set, list)) else v
+    for section, values in data.items():
+        for key, shipped in values.items():
+            default = settings.RUN_DEFAULTS[key] if section == 'run' else getattr(settings.home(section, key), key.upper())
+            if not isinstance(shipped, dict):       # The GenType tables add to the maps.
+                assert plain(default) == plain(shipped), (section, key, default, shipped)
