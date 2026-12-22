@@ -101,6 +101,19 @@ gen_types = ["Solar", "Hydro", "Wind", "Thermal", "Battery Storage", "Unknown"]
 # Overrides of the fuel type -> GenType map (FUEL_GENTYPE), used when the unit type says "fuel".
 [area.fuel_gentype]
 
+[hydro]
+# Hydro priority packing (area mode). The plan spreads a hydro group's MW over all its committed units (a site at 50%
+# runs every unit at 50%); this re-dispatches it onto fewer units, each at about unit_target of MWMax, in the order of
+# a priority file (CSV: Number of Bus, ID, Site, Priority Order; other columns are ignored).
+# "off": do nothing. "river": per area, the listed units' total planned MW goes over all of the area's listed units by
+# Priority Order (one order for the whole file). "site": per area & Site, each site keeps its planned MW, over its
+# own units by Priority Order. Area and area & GenType totals never change. Each hour's log has a `hydro` sheet.
+mode = "off"
+file = "Seed/HydroPriority.csv"         # Relative to this folder, or an absolute path.
+unit_target = 0.90                      # Online units run at about this share of their MWMax.
+unit_min = 0.80                         # A group that can't be packed within unit_min..unit_max is flagged in the
+unit_max = 0.95                         # `hydro` sheet. Units are brought on at no lower than unit_min while possible.
+
 [scale]
 # Last-ditch solve aids. They change the network (in both modes), only to keep the case solving; every change is listed
 # in the log's `exceptions` sheet for review. true / false.

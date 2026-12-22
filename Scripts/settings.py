@@ -10,11 +10,11 @@ from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 from typing import Any
-from . import area, prep, pw, scale, topo
+from . import area, hydro, prep, pw, scale, topo
 
 DEFAULT_FP = Path(__file__).resolve().parents[1] / 'settings.toml'
 
-MODULES = {'pw': pw, 'prep': prep, 'topology': topo, 'area': area, 'scale': scale}
+MODULES = {'pw': pw, 'prep': prep, 'topology': topo, 'area': area, 'scale': scale, 'hydro': hydro}
 
 RUN_DEFAULTS = {
     'mode': 'area',                         # 'area' or 'topology'
@@ -43,6 +43,7 @@ SETTINGS = {
              'balance_at_swing_limits', 'max_unknown_share', 'shortfall_report_mw', 'gen_types_from_pwb', 'gen_types', 'unit_gentype', 'fuel_gentype'},
     'scale': {'add_statcoms', 'drop_collapsed', 'exclude_vmin', 'exclude_vmax', 'statcom_vpu', 'statcom_vnom_min',
               'collapse_vpu', 'pvqv_dv_limit', 'initial_step', 'max_step', 'step_solves', 'final_max_rounds', 'max_workers'},
+    'hydro': {'mode', 'file', 'unit_target', 'unit_min', 'unit_max'},
 }
 # Code letter sets / maps, and gen IDs: compared against upper-cased codes.
 CODE_KEYS = {(area, 'UNIT_GENTYPE'), (area, 'FUEL_GENTYPE'), (area, 'MANUAL_UNIT_TYPES'), (area, 'LOAD_UNIT_TYPES'),
@@ -98,6 +99,9 @@ def _check_ranges(fp: Path, get: Callable[[ModuleType, str], Any]) -> None:
     _need(fp, get(area, 'LOSS_EXPONENT') >= 0, f'[area] loss_exponent must be 0 or more, not {get(area, "LOSS_EXPONENT")}')
     both = get(area, 'MANUAL_UNIT_TYPES') & get(area, 'LOAD_UNIT_TYPES')
     _need(fp, not both, f'[area] unit types {sorted(both)} are in both manual_unit_types and load_unit_types: a unit is either left alone or load')
+    _need(fp, get(hydro, 'MODE') in hydro.MODES, f'[hydro] mode must be one of {hydro.MODES}, not {get(hydro, "MODE")!r}')
+    lo, mid, hi = get(hydro, 'UNIT_MIN'), get(hydro, 'UNIT_TARGET'), get(hydro, 'UNIT_MAX')
+    _need(fp, 0 < lo <= mid <= hi <= 1, f'[hydro] needs 0 < unit_min <= unit_target <= unit_max <= 1, not {lo}, {mid}, {hi}')
     gen_types = set(get(area, 'GEN_TYPES'))
     bad = {v for n in ('UNIT_GENTYPE', 'FUEL_GENTYPE') for v in get(area, n).values() if v is not None and v not in gen_types}
     bad |= (get(area, 'CAPACITY_TYPES') | get(area, 'OFF_AT_ZERO_TYPES')) - gen_types

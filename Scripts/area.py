@@ -14,7 +14,7 @@ from typing import Any
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from . import prep, pw, scale
+from . import hydro, prep, pw, scale
 
 # ------------------ GenType ------------------
 GEN_TYPES = ['Solar', 'Hydro', 'Wind', 'Thermal', 'Battery Storage', 'Unknown']
@@ -547,10 +547,13 @@ def dispatch_bucket(rows: pd.DataFrame, target: float, gen_type: str, epc_online
     mw[on] = sign * capacity_share(abs(target), cap[on])
     return status, mw, 'Capacity'
 
-def gen_targets(epc_gen: pd.DataFrame, case_gen: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+def gen_targets(epc_gen: pd.DataFrame, case_gen: pd.DataFrame,
+                repack: Callable[[pd.DataFrame], None] | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     Returns (targets, bucket report). targets holds the case's gens which are online now or after commitment,
     except the giant swing and DC ties.
+    repack: called on the working table (every scalable gen) after the make-up, to change Status_Target and
+    MWSetPoint_Target within the plan (hydro.pack()); what it sets is part of the plan (Planned MW).
     """
     epc_gen, case_gen = scalable_gens(epc_gen), scalable_gens(case_gen)
     epc = epc_gen.assign(GenType=classify_gen_type(epc_gen), P=epc_gen['MWSetPoint'].fillna(0.0).where(closed(epc_gen), 0.0))
@@ -609,6 +612,8 @@ def gen_targets(epc_gen: pd.DataFrame, case_gen: pd.DataFrame) -> tuple[pd.DataF
                 status, mw, _ = dispatch_bucket(rows, more, str(g), epc_online)
                 df.loc[rows.index, 'Status_Target'] = status
                 df.loc[rows.index, 'MWSetPoint_Target'] = mw.where(status == 'Closed', 0.0)
+    if repack is not None:
+        repack(df)
     df['Plan Make-up MW'] = df['MWSetPoint_Target'] - own_mw
     df['Planned MW'] = df['MWSetPoint_Target']      # What the plan placed. Never rescaled: areas() measures the balances against it.
 
@@ -691,10 +696,12 @@ def shortfall(epc_gen: pd.DataFrame, case_gen: pd.DataFrame, gen_report: pd.Data
     return out.astype({c: 'Int64' for c in ('EPC BusNum', 'PWB BusNum', 'EPC Units', 'PWB Units')})   # Blank, not 101.0.
 
 def build_targets(epc: dict[str, pd.DataFrame], case: dict[str, pd.DataFrame], swing_buses: Collection[int] = (),
-                  island_by_bus: pd.Series | None = None) -> tuple[dict, dict]:
+                  island_by_bus: pd.Series | None = None, hydro_priority: pd.DataFrame | None = None) -> tuple[dict, dict]:
     """
     Returns (targets {'Gen', 'Load'} for scale.iterate_to_gen_load_targets(), reports {'area_load', 'area_gen', ...}).
     reports['shortfall']: the `shortfall` sheet (shortfall()).
+    hydro_priority (hydro.read_priority()): the listed Hydro units are re-dispatched by priority within the plan
+    (hydro.pack(), with hydro.MODE); reports['hydro'] is the `hydro` sheet (empty without it, or with MODE 'off').
     EPC gens with an ID in NETTED_GEN_IDS and no key in the PWB are taken off their area's load target (netted_gens()).
     reports['nonconforming']: ObjectIDs of the main island's non-conforming loads (flagged in either case; empty with
     SCALE_NONCONFORMING). They are out of the area totals, the balances and the make-up; those with a key in the EPC are
@@ -771,13 +778,16 @@ def build_targets(epc: dict[str, pd.DataFrame], case: dict[str, pd.DataFrame], s
     nonc_rows = nonconforming_targets(epc_load, case_nonc[keyed])
     load = pd.concat([load, nonc_rows])
     load_report = _nonconforming_report(load_report, case_nonc, keyed, nonc_rows)
-    gen, gen_report = gen_targets(off_swing(epc['Gen']), off_swing(case['Gen']))
+    hydro_report = [pd.DataFrame(columns=hydro.REPORT_COLUMNS)]
+    repack = (lambda df: hydro_report.append(hydro.pack(df, hydro_priority))) if hydro_priority is not None else None
+    gen, gen_report = gen_targets(off_swing(epc['Gen']), off_swing(case['Gen']), repack)
     short = shortfall(off_swing(epc['Gen']), off_swing(case['Gen']), gen_report, gen['Planned MW'])
     gen = pd.concat([gen, lu_rows, lu_scaled])
     _warn_load_unit_limits(pd.concat([lu_rows, lu_scaled]))
     gen, load, islanded_mw = _add_islanded(gen, load, islanded['Gen'], islanded['Load'])
     return {'Gen': gen, 'Load': load}, {'area_load': load_report, 'area_gen': gen_report, 'islanded': islanded_mw, 'islanded_epc': islanded_epc,
-                                        'nonconforming': nonc_ids, 'shortfall': short, 'swing': swing_epc(*swing_gens, swing_buses)}
+                                        'nonconforming': nonc_ids, 'shortfall': short, 'swing': swing_epc(*swing_gens, swing_buses),
+                                        'hydro': hydro_report[-1]}
 
 def _warn_load_unit_limits(rows: pd.DataFrame) -> None:
     """One line naming each load unit planned past its MWMin or MWMax (not clamped: the plan keeps the EPC's / scaled MW)."""
@@ -1061,7 +1071,8 @@ def compute_targets(SimAuto: pw.SimAutoApi, gv_fp: Path, pw_fp: Path) -> tuple[d
     seed_loss = area_losses(SimAuto)
     islands = scale.seed_islands(SimAuto, slack)
     SimAuto.CloseCase()
-    targets, reports = build_targets(epc, case, swing_buses=slack, island_by_bus=islands)
+    priority = hydro.read_priority() if hydro.MODE != 'off' else None
+    targets, reports = build_targets(epc, case, swing_buses=slack, island_by_bus=islands, hydro_priority=priority)
     reports['area_loss'] = loss_estimate(targets, reports['area_load'], seed_loss)
     return targets, reports
 

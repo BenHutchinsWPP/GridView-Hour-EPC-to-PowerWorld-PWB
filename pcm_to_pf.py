@@ -24,7 +24,7 @@ from typing import Any
 import traceback
 import numpy as np
 import pandas as pd
-from Scripts import area, prep, pw, scale, settings, topo
+from Scripts import area, hydro, prep, pw, scale, settings, topo
 
 cur_dir = Path(__file__).parent
 
@@ -272,7 +272,8 @@ def create_case(SimAuto: pw.SimAutoApi, gv_fp: Path, out_fp: Path) -> str | None
         if area_mode:
             # Before scaling (final None) nothing has been reached or balanced yet: the plan alone.
             scaled = targets if final is not None else None
-            log = {'areas': area.areas(final, reports, scaled, runs, swing_buses, final_loss), **log, 'shortfall': reports['shortfall']}
+            log = {'areas': area.areas(final, reports, scaled, runs, swing_buses, final_loss), **log, 'shortfall': reports['shortfall'],
+                   'hydro': reports['hydro']}
         return log
 
     # The plan first, so that a failure during the hour's long scaling still leaves it.
@@ -352,6 +353,15 @@ def check_inputs() -> None:
         raise SystemExit(f'use_pvqv needs {pvqv_fp}: run step 01 with compute_pvqv = true.')
     if run['mode'] == 'topology' and not dummy_bus_fp.exists():
         raise SystemExit(f'Topology mode needs {dummy_bus_fp}: run step 01 in topology mode.')
+    if run['mode'] == 'topology' and hydro.MODE != 'off':
+        print(f'WARNING: [hydro] mode = "{hydro.MODE}" is for area mode only: topology mode ignores it.')
+    if run['mode'] == 'area' and hydro.MODE != 'off':     # Read once here so a bad file stops the run before any hour.
+        if not hydro.file_path().exists():
+            raise SystemExit(f'[hydro] mode = "{hydro.MODE}" needs its priority file {hydro.file_path()}.')
+        try:
+            hydro.read_priority()
+        except ValueError as e:
+            raise SystemExit(f'[hydro] priority file: {e}')
 
 def hours_to_scale() -> list[tuple[Path, Path]]:
     """(EPC, output PWB) for every hour EPC without an output PWB yet."""
@@ -484,7 +494,7 @@ def _scale_hours_parallel(todo: list[tuple[Path, Path]], workers: int) -> None:
 
 # ================== Step 03: merge the hour logs ==================
 EXCEL_MAX_ROWS = 1_048_576
-MERGED_SHEETS = ['areas', 'exceptions', 'runs', 'shortfall']   # Fixed sheet names written by step 02 (topology mode: no areas, shortfall).
+MERGED_SHEETS = ['areas', 'exceptions', 'runs', 'shortfall', 'hydro']   # Fixed sheet names written by step 02 (topology mode: no areas, shortfall, hydro).
 HOUR_COLUMNS = ['Hour', 'Status', 'Final Swing MW', 'Unmet MW', 'Not Reached MW', 'Make-up MW', 'Balance MW', 'Worst Error MW', 'Worst AreaNumber',
                 'Worst Group', 'Exceptions Gen/Load', 'Exceptions STATCOM', 'Exceptions Branch']
 
