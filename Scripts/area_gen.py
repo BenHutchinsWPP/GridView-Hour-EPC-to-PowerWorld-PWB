@@ -256,9 +256,7 @@ def gen_targets(epc_gen: pd.DataFrame, case_gen: pd.DataFrame,
     df['Planned MW'] = df['MWSetPoint_Target']      # What the plan placed. Never rescaled: hour_log.areas() measures the balances against it.
 
     df['MWSetPoint'] = df['MWSetPoint'].where(case_tables.closed(df), 0.0)   # Open units are at 0 MW, as the engine expects.
-    df['Status_Seed'] = df['Status']
-    df['MWSetPoint_Seed'] = df['MWSetPoint']
-    df['ExclusionReason'] = ''
+    case_tables.mark_seed(df, 'Gen')
 
     on_seed, on_plan = case_tables.closed(df), df['Status_Target'] == 'Closed'
     g = df.groupby(keys)

@@ -81,7 +81,7 @@ def test_midrun_balancer_keeps_the_swing_near_zero_and_never_moves_it():
     sa = SwingSimAuto(gen, load)
     # Scale load from 200 to 3200 MW with gens fixed: without balancing, the swing would end at +3000 MW.
     targets = load_ramp_targets()
-    after_step, log = balance.midrun_balancer(sa)
+    after_step, log = balance.midrun_balancer(sa, None)
     scale.iterate_to_gen_load_targets(sa, targets, after_step=after_step)
     # The scaling log of every balance is kept in its run.
     assert [r.name for r in log] == [f'midrun{n}' for n in range(1, len(log) + 1)] and all(len(r.log['step_df']) for r in log)
@@ -91,7 +91,7 @@ def test_midrun_balancer_keeps_the_swing_near_zero_and_never_moves_it():
     assert ('Gen', '99') not in sa.applied                              # The swing unit was never written.
     # Balancing moves gen only: the load reached its own target.
     assert targets['Load'].loc['l1', 'SMW_Target'] == 3200 and abs(cell(targets['Load'], 'l1', 'SMW') - 3200) < 1e-6
-    balance.balance_swing(sa)
+    balance.balance_swing(sa, None)
     assert abs(swing()) < balance.BALANCE_TOL_MW and ('Gen', '99') not in sa.applied
 
 def load_ramp_targets():
@@ -100,8 +100,8 @@ def load_ramp_targets():
                               MWSetPoint=[100.0], MWSetPoint_Target=[100.0]),
             'Load': targets_df(ObjectID=['l1'], BusNum=[3], ID='1', Status='Closed', Status_Target='Closed',
                                DistStatus='Open', DistStatus_Target='Open', AreaNumber=1,
-                               **{c: [v] for c, v in zip(scale.SCALED['Load'], [200.0, 20.0, 0, 0, 0, 0, 0, 0])},
-                               **{f'{c}_Target': [v] for c, v in zip(scale.SCALED['Load'], [3200.0, 320.0, 0, 0, 0, 0, 0, 0])})}
+                               **{c: [v] for c, v in zip(case_tables.SCALED['Load'], [200.0, 20.0, 0, 0, 0, 0, 0, 0])},
+                               **{f'{c}_Target': [v] for c, v in zip(case_tables.SCALED['Load'], [3200.0, 320.0, 0, 0, 0, 0, 0, 0])})}
 
 def test_swing_band_and_limit_trigger():
     gen, load = swing_case()
@@ -116,14 +116,14 @@ def test_swing_band_and_limit_trigger():
         assert balance.swing_band(gen, []) == (-np.inf, np.inf)                 # Off.
 
         sa = SwingSimAuto(gen, load)
-        after_step, log = balance.midrun_balancer(sa)
+        after_step, log = balance.midrun_balancer(sa, None)
         targets = load_ramp_targets()
         scale.iterate_to_gen_load_targets(sa, targets, after_step=after_step)
         assert log == [] and targets['Load'].loc['l1', 'SMW'] == 3200      # Never balanced.
 
         balance.BALANCE_AT_SWING_LIMITS = True                                  # Balance at the swing's MWMax (500 MW).
         sa = SwingSimAuto(gen, load)
-        after_step, log = balance.midrun_balancer(sa)
+        after_step, log = balance.midrun_balancer(sa, None)
         scale.iterate_to_gen_load_targets(sa, load_ramp_targets(), after_step=after_step)
         assert len(log) >= 1 and all(r.before > 500 for r in log)
         assert swing_mw(sa.table('Gen'), [])[0] <= 500
@@ -153,9 +153,9 @@ def test_midrun_balance_keeps_gens_within_mwmax():
         balance.BALANCE_TRIGGER_MW = 20.0
         area_gen.MAKEUP = False             # Else the plan puts s1's 50 MW on t1 and the swing never moves.
         targets, _ = area.build_targets({'Gen': epc_gen, 'Load': epc_load}, case_tables.read_case(sa), swing_buses=[99])
-        after_step, log = balance.midrun_balancer(sa)
+        after_step, log = balance.midrun_balancer(sa, None)
         scale.iterate_to_gen_load_targets(sa, targets, after_step=after_step)
-        balance.balance_swing(sa)
+        balance.balance_swing(sa, None)
     assert len(log) >= 1
     final = sa.table('Gen').set_index('ObjectID')
     assert final.loc['s1', 'MWSetPoint'] <= final.loc['s1', 'MWMax'] + 1e-9
@@ -164,7 +164,7 @@ def test_midrun_balance_keeps_gens_within_mwmax():
 def test_balance_df_counts_the_whole_load_change():
     gen, load = swing_case()
     sa = SwingSimAuto(gen, load.assign(IMW=100.0))      # 300 MW of load against 200 MW of gen: the swing is at +100.
-    first = hour_log.runs_sheet(balance.balance_swing(sa)).iloc[0]
+    first = hour_log.runs_sheet(balance.balance_swing(sa, None)).iloc[0]
     assert first['Run'] == 'balance1' and abs(first['Swing MW Before'] - 100) < 1e-9
     assert first['Load MW Moved'] == 0 and abs(first['Gen MW Moved'] - 100) < 1e-6    # All onto gen, I part included.
 
@@ -184,10 +184,10 @@ def test_slack_bus_gens_are_the_swing_when_there_is_no_giant_swing():
     load = loads([('l1', 1, 'Closed', 200.0, 0.0, 0.0, 20.0)]).assign(BusNum=3, NomkV=230.0, BusName='b')
     sa = SwingSimAuto(gen, load, slack=[9])
     assert slack_buses(sa) == [9]
-    after_step, log = balance.midrun_balancer(sa)
+    after_step, log = balance.midrun_balancer(sa, None)
     scale.iterate_to_gen_load_targets(sa, load_ramp_targets(), after_step=after_step)
     assert len(log) >= 1 and ('Gen', '9') not in sa.applied
-    balance.balance_swing(sa)
+    balance.balance_swing(sa, None)
     # s1's key isn't in the EPC: it only has to end within its limits (0 to 1000 MW), not at 0.
     assert -balance.BALANCE_TOL_MW < swing_mw(sa.table('Gen'), [9])[0] < 1000 + balance.BALANCE_TOL_MW
     assert ('Gen', '9') not in sa.applied
@@ -199,7 +199,7 @@ def test_own_slack_with_wide_limits_is_kept_near_its_plan_while_scaling():
                 ('g2', 1, '3', 'Closed', 'HY', 100.0, 5000.0, 0.0)]).assign(BusNum=[9, 1, 2], MW=0.0, NomkV=230.0, BusName='b')
     load = loads([('l1', 1, 'Closed', 200.0, 0.0, 0.0, 20.0)]).assign(BusNum=3, NomkV=230.0, BusName='b')
     sa = SwingSimAuto(gen, load, slack=[9])
-    after_step, log = balance.midrun_balancer(sa)
+    after_step, log = balance.midrun_balancer(sa, None)
     seen = []
     def watch(SimAuto, targets, progress):
         seen.append(swing_mw(sa.table('Gen'), [9])[0])         # Before any balance: what the step left.
@@ -222,7 +222,7 @@ def test_own_slack_planned_at_its_limit_does_not_balance_every_step():
                 ('g2', 1, '3', 'Closed', 'HY', 100.0, 5000.0, 0.0)]).assign(BusNum=[9, 1, 2], MW=0.0, NomkV=230.0, BusName='b')
     load = loads([('l1', 1, 'Closed', 200.0, 0.0, 0.0, 20.0)]).assign(BusNum=3, NomkV=230.0, BusName='b')
     sa = SwingSimAuto(gen, load, slack=[9])
-    after_step, log = balance.midrun_balancer(sa)
+    after_step, log = balance.midrun_balancer(sa, None)
     out = scale.iterate_to_gen_load_targets(sa, load_ramp_targets(), after_step=after_step)
     assert 1 <= len(log) <= 10 and len(out['step_df']) <= 25, (len(log), len(out['step_df']))
     assert all(abs(r.after + 500.0) < 1.0 for r in log)                                # 500 MW inside its MWMax.
@@ -240,7 +240,7 @@ def test_own_slack_ends_at_its_epc_mw_when_its_key_is_in_the_epc():
     sa = SwingSimAuto(gen, load, slack=[9])
     after_step, _ = balance.midrun_balancer(sa, swing)
     scale.iterate_to_gen_load_targets(sa, load_ramp_targets(), after_step=after_step)
-    balance.balance_swing(sa, epc=swing)
+    balance.balance_swing(sa, swing)
     assert abs(swing_mw(sa.table('Gen'), [9])[0] - 300.0) < balance.BALANCE_TOL_MW and ('Gen', '9') not in sa.applied
     # The goal stays within the slack's limits, 0 (not a positive MWMin) to MWMax: an EPC MW past MWMax is capped, and a
     # slack Open in the EPC aims at 0 although its MWMin is 50.
@@ -254,7 +254,7 @@ def test_own_slack_ends_at_its_epc_mw_when_its_key_is_in_the_epc():
     t = load_ramp_targets()
     t['Load']['SMW_Target'] = 200.0
     t['Gen']['MWSetPoint'], t['Gen']['MWSetPoint_Target'], t['Gen']['MWMax'] = 400.0, 400.0, 1000.0
-    balance.prebalance_targets(t, swing_change=-150.0)
+    balance.prebalance_targets(t, pd.DataFrame({'Seed MW': [150.0], 'EPC MW': [300.0]}))
     assert t['Gen'].loc['g1', 'MWSetPoint_Target'] == 250.0 and t['Load'].loc['l1', 'SMW_Target'] == 200.0
 
 def ledger_run(mutate=None, slack=(99,), makeup=False):
@@ -269,11 +269,11 @@ def ledger_run(mutate=None, slack=(99,), makeup=False):
     sa = SwingSimAuto(gen, load, slack=[b for b in slack if b != 99])
     sa.bad = {'4'}                                              # Any write to g3 diverges: it is held back.
     targets, reports = area.build_targets({'Load': epc_load, 'Gen': epc_gen}, {'Load': load, 'Gen': gen}, swing_buses=list(slack))
-    after_step, midrun_log = balance.midrun_balancer(sa)
+    after_step, midrun_log = balance.midrun_balancer(sa, None)
     scale.iterate_to_gen_load_targets(sa, targets, after_step=after_step)
     mk = balance.makeup(sa, targets) if makeup else []
     assert mk or not makeup
-    runs = [*midrun_log, *mk, *balance.balance_swing(sa, targets)]
+    runs = [*midrun_log, *mk, *balance.balance_swing(sa, None, targets)]
     assert midrun_log and any(r.moved is not None for r in runs if r.name.startswith('balance'))
     return hour_log.areas(case_tables.read_case(sa), reports, targets, runs, swing_buses=list(slack)), targets
 
@@ -302,7 +302,7 @@ def test_midrun_balance_aims_inside_the_band():
     with saved_settings():
         balance.BALANCE_TRIGGER_MW, balance.BALANCE_AT_SWING_LIMITS = 1000.0, True
         sa = SwingSimAuto(gen, load)
-        after_step, log = balance.midrun_balancer(sa)
+        after_step, log = balance.midrun_balancer(sa, None)
         scale.iterate_to_gen_load_targets(sa, load_ramp_targets(), after_step=after_step)
     assert len(log) >= 1 and abs(log[0].after - 200.0) < 1.0
 
@@ -315,7 +315,7 @@ def test_final_balance_keeps_the_hour_when_a_round_fails():
     saved = scale.iterate_to_gen_load_targets
     scale.iterate_to_gen_load_targets = fails
     try:
-        runs = balance.balance_swing(sa)
+        runs = balance.balance_swing(sa, None)
     finally:
         scale.iterate_to_gen_load_targets = saved
     assert [r.name for r in runs] == ['balance1'] and runs[0].note.startswith('stopped: Could not solve') and runs[0].after == runs[0].after
@@ -356,7 +356,7 @@ def test_makeup_keeps_the_hour_and_its_note_when_its_scaling_fails():
 def test_midrun_balance_failure_keeps_the_hour_and_its_network_log():
     gen, load = swing_case()
     sa = SwingSimAuto(gen, load)
-    after_step, log = balance.midrun_balancer(sa)
+    after_step, log = balance.midrun_balancer(sa, None)
     run = scale.iterate_to_gen_load_targets
     def balance_fails(SimAuto, targets, **kwargs):
         e = pw.SimAutoError('Could not solve the original input case.')
@@ -382,14 +382,14 @@ def test_final_balance_leaves_units_the_main_scaling_excluded():
     sa.base['Load'].loc[3, 'SMW'] = 600.0                                          # Swing at +400 MW.
     scaled = {'Gen': targets_df(ObjectID=['g1'], BusNum=[1]).assign(ExclusionReason='PVQV', HeldReason=''),
               'Load': targets_df(ObjectID=['l1'], BusNum=[3]).assign(HeldReason='')}
-    balance.balance_swing(sa, scaled)
+    balance.balance_swing(sa, None, scaled)
     out = sa.table('Gen').set_index('ObjectID')
     assert out.loc['g1', 'MWSetPoint'] == 100.0 and out.loc['g2', 'MWSetPoint'] > 100.0
 
 def test_midrun_balance_leaves_units_the_main_scaling_excluded():
     gen, load = swing_case()
     sa = SwingSimAuto(gen, load)
-    after_step, log = balance.midrun_balancer(sa)
+    after_step, log = balance.midrun_balancer(sa, None)
     targets = load_ramp_targets()
     targets['Gen']['ExclusionReason'] = 'PVQV'                                     # g1: excluded by the main scaling.
     scale.iterate_to_gen_load_targets(sa, targets, after_step=after_step)
@@ -408,24 +408,24 @@ def test_prebalance_targets_moves_gen_only_and_leaves_what_gens_cannot_take_on_t
     t = load_ramp_targets()
     t['Load']['SMW_Target'] = 600.0
     t['Gen']['MWMax'] = 150.0
-    moved = balance.prebalance_targets(t)
+    moved = balance.prebalance_targets(t, None)
     assert t['Gen'].loc['g1', 'MWSetPoint_Target'] == 150.0
     assert t['Load'].loc['l1', 'SMW_Target'] == 600.0 and t['Load'].loc['l1', 'SMvar_Target'] == 320.0
     assert moved is not None
     assert balance.mw_changes(moved) == {'Gen MW Change': 50.0, 'Load MW Change': 0.0}
     t['Gen']['MWMax'] = 1000.0
-    balance.prebalance_targets(t)
+    balance.prebalance_targets(t, None)
     assert t['Gen'].loc['g1', 'MWSetPoint_Target'] == 500.0
-    assert balance.prebalance_targets(t) is None                                     # Balanced now: nothing to move.
+    assert balance.prebalance_targets(t, None) is None                                     # Balanced now: nothing to move.
 
 def test_prebalanced_targets_need_no_midrun_balance():
     gen, load = swing_case()
     sa = SwingSimAuto(gen, load)
     targets = load_ramp_targets()                                                # Without it: +3000 MW onto the swing.
     targets['Gen']['MWMax'] = 1e4                                                # g1 100 -> 3100, l1 stays 3200.
-    balance.prebalance_targets(targets)
+    balance.prebalance_targets(targets, None)
     assert targets['Gen'].loc['g1', 'MWSetPoint_Target'] == 3100.0
-    after_step, runs = balance.midrun_balancer(sa)
+    after_step, runs = balance.midrun_balancer(sa, None)
     scale.iterate_to_gen_load_targets(sa, targets, after_step=after_step)
     assert runs == [] and abs(swing_mw(sa.table('Gen'), [])[0]) < 1e-6
 
@@ -440,10 +440,10 @@ def test_prebalance_targets_counts_only_what_will_move():
     gen.loc['gx', 'ExclusionReason'] = 'PVQV'
     load = targets_df(ObjectID=['l1', 'l2', 'l3'], BusNum=[5, 6, 7], ID='1', Status=['Closed', 'Closed', 'Open'],
                       Status_Target=['Closed', 'Closed', 'Open'], DistStatus=['Closed', 'Open', 'Closed'], DistStatus_Target='Open',
-                      **{c: [0.0] * 3 for c in scale.SCALED['Load']}, **{f'{c}_Target': [0.0] * 3 for c in scale.SCALED['Load']})
+                      **{c: [0.0] * 3 for c in case_tables.SCALED['Load']}, **{f'{c}_Target': [0.0] * 3 for c in case_tables.SCALED['Load']})
     load['SMW'], load['SMW_Target'] = 100.0, 100.0
     load['DistMWInput'] = [40.0, 30.0, 20.0]
-    balance.prebalance_targets({'Gen': gen, 'Load': load})
+    balance.prebalance_targets({'Gen': gen, 'Load': load}, None)
     assert gen['MWSetPoint_Target'].round(9).to_dict() == {'g1': 190.0, 'gx': 150.0, 'g_open': 50.0, 'gcap': 300.0}
     assert load['SMW_Target'].round(9).tolist() == [100.0, 100.0, 100.0]
 
@@ -452,8 +452,8 @@ def test_prebalance_targets_counts_losses():
     t = load_ramp_targets()
     t['Load']['SMW_Target'] = 1100.0
     t['Gen']['MWSetPoint_Target'], t['Gen']['MWMax'] = 1000.0, 2000.0
-    assert balance.prebalance_targets(t, 0.0) is None
-    balance.prebalance_targets(t, loss_change=-40.0)
+    assert balance.prebalance_targets(t, None, 0.0) is None
+    balance.prebalance_targets(t, None, loss_change=-40.0)
     assert abs(cell(t['Gen'], 'g1', 'MWSetPoint_Target') - 960.0) < 1e-9
     assert t['Load'].loc['l1', 'SMW_Target'] == 1100.0
 
@@ -578,7 +578,7 @@ def test_a_gen_above_mwmax_is_not_raised_by_any_placement():
     t['Gen'] = targets_df(ObjectID=['hi', 'lo'], BusNum=[1, 2], ID='1', Status='Closed', Status_Target='Closed',
                           MWSetPoint=[600.0, 100.0], MWSetPoint_Target=[600.0, 100.0], MWMax=[500.0, 1000.0])
     with contextlib.redirect_stdout(io.StringIO()):
-        balance.prebalance_targets(t)
+        balance.prebalance_targets(t, None)
     assert t['Gen']['MWSetPoint_Target'].to_dict() == {'hi': 600.0, 'lo': 300.0}
     # makeup_targets: gx (same group) is 60 MW short; hi can't take any, lo takes all 60.
     tg = targets_df(ObjectID=['hi', 'lo', 'gx'], AreaNumber=1, BusNum=[1, 2, 3], ID='1', UnitTypeCode='GT', FuelTypeCode='',
@@ -621,7 +621,7 @@ def test_midrun_balance_skips_gens_the_scaling_takes_to_zero():
     t['Gen'] = targets_df(ObjectID=['g1', 'g2', 'g3'], BusNum=[1, 2, 4], ID='1', Status='Closed', Status_Target=['Open', 'Closed', 'Closed'],
                           MWSetPoint=[100.0] * 3, MWSetPoint_Target=[0.0, 100.0, 0.0])
     sa = SwingSimAuto(gen, load)
-    after_step, log = balance.midrun_balancer(sa)
+    after_step, log = balance.midrun_balancer(sa, None)
     scale.iterate_to_gen_load_targets(sa, t, after_step=after_step)
     moved: list[Any] = [r.moved for r in log]      # Optional in Run; None would fail the lookups below, as before.
     assert log and all(m['Gen'].index.tolist() == ['g2'] for m in moved)
@@ -640,13 +640,13 @@ def own_slack_ramp(lo, hi, trigger, down=False):
         sa.base['Load'].loc[3, 'SMW'] = 3200.0
     with saved_settings(), contextlib.redirect_stdout(io.StringIO()):
         balance.BALANCE_TRIGGER_MW = trigger
-        after_step, log = balance.midrun_balancer(sa)
+        after_step, log = balance.midrun_balancer(sa, None)
         t = load_ramp_targets()
         if down:
-            for c in scale.SCALED['Load']:
+            for c in case_tables.SCALED['Load']:
                 t['Load'][c], t['Load'][f'{c}_Target'] = t['Load'][f'{c}_Target'].copy(), t['Load'][c].copy()
         out = scale.iterate_to_gen_load_targets(sa, t, after_step=after_step)
-        balance.balance_swing(sa)
+        balance.balance_swing(sa, None)
     return log, out['step_df'], swing_mw(sa.table('Gen'), [9])[0], swing_goal(sa.table('Gen'), [9])
 
 def test_midrun_balance_of_an_own_slack_with_no_range_stays_cheap():
@@ -685,7 +685,7 @@ def test_final_balance_failing_inside_its_scaling_keeps_one_row():
     scale.iterate_to_gen_load_targets = boom
     try:
         with contextlib.redirect_stdout(io.StringIO()):
-            runs = balance.balance_swing(sa)
+            runs = balance.balance_swing(sa, None)
     finally:
         scale.iterate_to_gen_load_targets = real
     assert [r.name for r in runs] == ['balance1'] and "failed: RuntimeError('inside')" in runs[0].note

@@ -6,7 +6,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 import numpy as np
 import pandas as pd
-from . import case_tables, scale
+from . import case_tables
 
 # ------------------ Load targets ------------------
 def sign_totals(value: pd.Series, area: pd.Series, name: str) -> pd.DataFrame:
@@ -72,16 +72,13 @@ def nonconforming_targets(epc_load: pd.DataFrame, case_load: pd.DataFrame) -> pd
     df['Method'] = 'EPC 1:1'
     df['Basis MW'] = np.where(on, e['SMW'].fillna(0.0), 0.0)
     df['Basis Mvar'] = np.where(on, e['SMvar'].fillna(0.0), 0.0)
-    for c in ['IMW', 'IMvar', 'ZMW', 'ZMvar', 'DistMWInput', 'DistMvarInput']:
+    for c in case_tables.NOT_CONSTANT_POWER:
         df[f'{c}_Target'] = 0.0
     df['SMW_Target'], df['SMvar_Target'] = df['Basis MW'], df['Basis Mvar']
     df['Planned MW'] = df['SMW_Target']
     df['Status_Target'] = e['Status'].to_numpy()
     df['DistStatus_Target'] = 'Open'
-    for c in [*scale.STATUS['Load'], *scale.SCALED['Load']]:
-        df[f'{c}_Seed'] = df[c]
-    df['ExclusionReason'] = ''
-    df['Nonconforming'] = True
+    case_tables.mark_seed(df, 'Load')
     return df.set_index('ObjectID')
 
 def _nonconforming_report(load_report: pd.DataFrame, case_nonc: pd.DataFrame, keyed: pd.Series,
@@ -136,15 +133,12 @@ def load_targets(epc_load: pd.DataFrame, case_load: pd.DataFrame, no_mvar: Colle
     df['SMvar_Target'] = sign_share(df['Basis Mvar'], df['AreaNumber'], tgt['Mvar +'], tgt['Mvar -'],
                                     fallback=df['Basis MW'].abs().where(~df['ObjectID'].isin(no_mvar), 0.0))
 
-    for c in ['IMW', 'IMvar', 'ZMW', 'ZMvar', 'DistMWInput', 'DistMvarInput']:
+    for c in case_tables.NOT_CONSTANT_POWER:
         df[f'{c}_Target'] = 0.0
     df['Planned MW'] = df['SMW_Target']             # What the plan placed. Never rescaled: hour_log.areas() measures the balances against it.
     df['Status_Target'] = df['Status']
     df['DistStatus_Target'] = 'Open'
-    for c in [*scale.STATUS['Load'], *scale.SCALED['Load']]:
-        df[f'{c}_Seed'] = df[c]
-    df['ExclusionReason'] = ''
-    df['Nonconforming'] = False
+    case_tables.mark_seed(df, 'Load')
 
     planned = pd.concat([sign_totals(df['SMW_Target'], df['AreaNumber'], 'MW'),
                          sign_totals(df['SMvar_Target'], df['AreaNumber'], 'Mvar')], axis=1)
@@ -187,7 +181,7 @@ def load_targets(epc_load: pd.DataFrame, case_load: pd.DataFrame, no_mvar: Colle
 def load_unit_loads(units: pd.DataFrame) -> pd.DataFrame:
     """Load units as load_targets() rows (Closed ones' SMW = -MWSetPoint, no Mvar, conforming, no dist gen)."""
     df = units[[c for c in [*case_tables.KEY_FIELDS, 'Status'] if c in units]].copy()
-    for c in scale.SCALED['Load']:
+    for c in case_tables.SCALED['Load']:
         df[c] = 0.0
     df['SMW'] = -units['MWSetPoint'].fillna(0.0)
     df['AGC'], df['DistStatus'] = '', 'Open'
@@ -204,8 +198,7 @@ def _load_unit_rows(units: pd.DataFrame, method: str, status: pd.Series, mw: pd.
     df['Basis Status'] = df['Status_Target'] = status.to_numpy()
     df['Basis MW'] = df['MWSetPoint_Target'] = df['Planned MW'] = np.where(status.to_numpy() == 'Closed', mw.to_numpy(), 0.0)
     df['MWSetPoint'] = df['MWSetPoint'].where(case_tables.closed(df), 0.0)      # Open units are at 0 MW, as the engine expects.
-    df['Status_Seed'], df['MWSetPoint_Seed'] = df['Status'], df['MWSetPoint']
-    df['ExclusionReason'] = ''
+    case_tables.mark_seed(df, 'Gen')
     return df.set_index('ObjectID')
 
 def load_unit_targets(epc_units: pd.DataFrame, case_units: pd.DataFrame) -> pd.DataFrame:

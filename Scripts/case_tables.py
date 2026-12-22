@@ -5,19 +5,35 @@ totals by area & group.
 from collections.abc import Sequence
 import numpy as np
 import pandas as pd
-from . import pw, scale
+from . import pw
 from .swing import SWING_ID
 
-# ------------------ Fields read from each case ------------------
-KEY_FIELDS = ['ObjectID', 'BusNum', 'BusName', 'NomkV', 'ID', 'AreaNumber']
-LOAD_FIELDS = [*KEY_FIELDS, 'Status', 'AGC', 'DistStatus', *scale.SCALED['Load']]
-GEN_FIELDS = [*KEY_FIELDS, 'Status', 'MW', 'MWSetPoint', 'MWMax', 'MWMin', 'UnitTypeCode', 'FuelTypeCode']
+# ------------------ Fields ------------------
+# Per table: each status field, and the MW/Mvar fields which must be 0 while it is Open.
+STATUS = {
+    'Gen': {'Status': ['MWSetPoint']},
+    'Load': {'Status': ['SMW', 'SMvar', 'IMW', 'IMvar', 'ZMW', 'ZMvar', 'DistMWInput', 'DistMvarInput'], 'DistStatus': ['DistMWInput', 'DistMvarInput']},
+}
+# The fields which get scaled.
+SCALED = {table: statuses['Status'] for table, statuses in STATUS.items()}
 LOAD_P = ['SMW', 'IMW', 'ZMW']
 LOAD_Q = ['SMvar', 'IMvar', 'ZMvar']
+NOT_CONSTANT_POWER = [c for c in SCALED['Load'] if c not in ('SMW', 'SMvar')]     # GridView uses SMW and SMvar only.
+
+# Read from each case.
+KEY_FIELDS = ['ObjectID', 'BusNum', 'BusName', 'NomkV', 'ID', 'AreaNumber']
+LOAD_FIELDS = [*KEY_FIELDS, 'Status', 'AGC', 'DistStatus', *SCALED['Load']]
+GEN_FIELDS = [*KEY_FIELDS, 'Status', 'MW', 'MWSetPoint', 'MWMax', 'MWMin', 'UnitTypeCode', 'FuelTypeCode']
 
 def read_case(SimAuto: pw.SimAutoApi) -> dict[str, pd.DataFrame]:
     """Loads & gens of the open case (PWB, or an EPC opened in PowerWorld)."""
     return {'Load': pw.get_df(SimAuto, 'Load', LOAD_FIELDS), 'Gen': pw.get_df(SimAuto, 'Gen', GEN_FIELDS)}
+
+def mark_seed(df: pd.DataFrame, table: str) -> None:
+    """Target rows' _Seed columns, from the values in df now, and a blank ExclusionReason."""
+    for c in [*STATUS[table], *SCALED[table]]:
+        df[f'{c}_Seed'] = df[c]
+    df['ExclusionReason'] = ''
 
 def closed(df: pd.DataFrame) -> pd.Series:
     return df['Status'] == 'Closed'

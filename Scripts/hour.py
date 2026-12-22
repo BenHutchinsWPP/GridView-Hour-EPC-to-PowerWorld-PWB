@@ -42,8 +42,7 @@ def unconverted_loads(case_load: pd.DataFrame) -> pd.DataFrame:
     Closed loads still carrying constant current/impedance or distributed generation: what step 01 leaves none of, except
     loads it couldn't converge. An old Prepared.pwb (from before the constant-power conversion) has them all.
     """
-    cols = ['IMW', 'IMvar', 'ZMW', 'ZMvar', 'DistMWInput', 'DistMvarInput']
-    on = (case_load[cols] != 0).any(axis=1) | (case_load['DistStatus'] == 'Closed')
+    on = (case_load[case_tables.NOT_CONSTANT_POWER] != 0).any(axis=1) | (case_load['DistStatus'] == 'Closed')
     return case_load[case_tables.closed(case_load) & on]
 
 def warn_unconverted_loads(case_load: pd.DataFrame) -> int:
@@ -99,9 +98,7 @@ def scale_hour(SimAuto: pw.SimAutoApi, gv_fp: Path, out_fp: Path, s: HourSetting
         if losses is not None and len(losses):
             print(f'Losses: seed {losses["Seed Loss MW"].sum():,.0f} MW, estimated {losses["Est. Loss MW"].sum():,.0f} MW '
                   f'at the target load (loss_exponent {area.LOSS_EXPONENT:g}).')
-        # The case's own slack gens whose key is in the EPC end at their EPC MW: the other gens make up their move.
-        swing_change = float((reports['swing']['Seed MW'] - reports['swing']['EPC MW']).sum())
-        moved = balance.prebalance_targets(targets, loss_change, swing_change=swing_change)
+        moved = balance.prebalance_targets(targets, reports['swing'], loss_change)
         if moved is not None:
             pre_runs = [scale.Run('prebalance', moved=moved, note='targets moved before scaling')]
     log_fp = out_fp.with_name(gv_fp.stem + '_Log.xlsx')
@@ -156,7 +153,7 @@ def scale_hour(SimAuto: pw.SimAutoApi, gv_fp: Path, out_fp: Path, s: HourSetting
             runs.append(scale.Run('makeup', note=f'failed: {e!r}'))
     if s.balance_swing:
         try:
-            runs += balance.balance_swing(SimAuto, targets, epc=reports['swing'])
+            runs += balance.balance_swing(SimAuto, reports['swing'], targets)
         except Exception as e:     # Last resort: balance_swing() keeps its own failed rounds; never lose the hour.
             print(f'WARNING: final balance failed: {e!r}. Saving the case as it is.')
             runs.append(scale.Run('balance', note=f'failed: {e!r}'))

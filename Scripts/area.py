@@ -71,7 +71,7 @@ def build_targets(epc: dict[str, pd.DataFrame], case: dict[str, pd.DataFrame], s
     EPC gens with an ID in NETTED_GEN_IDS and no key in the PWB are taken off their area's load target (netted_gens()).
     reports['nonconforming']: ObjectIDs of the main island's non-conforming loads (flagged in either case; empty with
     SCALE_NONCONFORMING). They are out of the area totals, the balances and the make-up; those with a key in the EPC are
-    target rows (Nonconforming True, Method 'EPC 1:1': the EPC's status and MW/Mvar), the rest are left as is.
+    target rows (Method 'EPC 1:1': the EPC's status and MW/Mvar), the rest are left as is.
     Gens on swing_buses (the slack bus) are left out of both cases: the solution sets their MW, and swing balancing
     deals with what they carry.
     island_by_bus (islands.seed_islands()): the PWB's gens/loads outside the main island take no share of the targets
@@ -130,7 +130,7 @@ def _add_islanded(gen: pd.DataFrame, load: pd.DataFrame, i_gen: pd.DataFrame, i_
     i_gen = i_gen[i_gen['ID'] != SWING_ID]
     i_gen, i_load = i_gen[case_tables.closed(i_gen)].copy(), i_load[case_tables.closed(i_load)].copy()
     for df, table in ((i_gen, 'Gen'), (i_load, 'Load')):
-        for c in [*scale.STATUS[table], *scale.SCALED[table]]:
+        for c in [*case_tables.STATUS[table], *case_tables.SCALED[table]]:
             df[f'{c}_Seed'] = df[c]
             df[f'{c}_Target'] = df[c]
         islands.turn_off_targets(df, table, df.index == df.index)
@@ -138,7 +138,6 @@ def _add_islanded(gen: pd.DataFrame, load: pd.DataFrame, i_gen: pd.DataFrame, i_
     i_gen['Planned MW'], i_load['Planned MW'] = 0.0, 0.0
     gen, load = gen.assign(Islanded=False), load.assign(Islanded=False)
     i_gen['Islanded'], i_load['Islanded'] = True, True
-    i_load['Nonconforming'] = False
     mw = pd.concat([case_tables.by_gen(i_gen, i_gen['MWSetPoint']), case_tables.by_group(i_load, i_load[case_tables.LOAD_P].sum(axis=1))])
     mw = mw.groupby(level=['AreaNumber', 'Group']).sum()        # Load units and loads share an area's Load row.
     islands.print_islanded({'Gen': len(i_gen), 'Load': len(i_load)}, set(i_gen['ExclusionReason']) | set(i_load['ExclusionReason']))

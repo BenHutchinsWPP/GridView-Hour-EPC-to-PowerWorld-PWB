@@ -176,8 +176,6 @@ EXCEPTION_COLUMNS = ['Table', 'ObjectID', 'AreaNumber', 'Group', 'BusNum', 'Seed
 
 RUN_COLUMNS = ['Run', 'At', 'Swing MW Before', 'Swing MW After', 'Gen MW Moved', 'Load MW Moved', 'Steps', 'Diverged Steps', 'Note']
 
-_P = ['SMW', 'IMW', 'ZMW']
-
 def _by_id(df: pd.DataFrame) -> pd.DataFrame:
     return df.set_index('ObjectID') if 'ObjectID' in df.columns else df
 
@@ -185,7 +183,7 @@ def _mw(table: str, df: pd.DataFrame, suffix: str = '') -> pd.Series:
     """Gen MWSetPoint, or Load SMW + IMW + ZMW (the columns present), each with `suffix`."""
     if table == 'Gen':
         return df[f'MWSetPoint{suffix}']
-    return df[[f'{c}{suffix}' for c in _P if f'{c}{suffix}' in df.columns]].sum(axis=1)
+    return df[[f'{c}{suffix}' for c in case_tables.LOAD_P if f'{c}{suffix}' in df.columns]].sum(axis=1)
 
 def _element_info(table: str, df: pd.DataFrame) -> dict:
     """{ObjectID: AreaNumber, Group, BusNum, Seed MW, Target MW} of a targets table (blank where the table lacks it)."""
@@ -197,9 +195,9 @@ def _element_info(table: str, df: pd.DataFrame) -> dict:
         group = case_tables.gen_type(df) if {'UnitTypeCode', 'FuelTypeCode'} <= set(df.columns) else pd.Series('', index=df.index)
         target = df['Planned MW'] if 'Planned MW' in df else df['MWSetPoint_Target'] if 'MWSetPoint_Target' in df else nan
     else:
-        seed = df['P_Seed'] if 'P_Seed' in df else _mw(table, df, '_Seed') if f'{_P[0]}_Seed' in df else nan
+        seed = df['P_Seed'] if 'P_Seed' in df else _mw(table, df, '_Seed') if f'{case_tables.LOAD_P[0]}_Seed' in df else nan
         group = pd.Series('Load', index=df.index)
-        target = df['Planned MW'] if 'Planned MW' in df else _mw(table, df, '_Target') if f'{_P[0]}_Target' in df else nan
+        target = df['Planned MW'] if 'Planned MW' in df else _mw(table, df, '_Target') if f'{case_tables.LOAD_P[0]}_Target' in df else nan
     frame = pd.DataFrame({'AreaNumber': df['AreaNumber'] if 'AreaNumber' in df else nan, 'Group': group,
                           'BusNum': df['BusNum'] if 'BusNum' in df else nan, 'Seed MW': seed, 'Target MW': target})
     return frame.to_dict('index')

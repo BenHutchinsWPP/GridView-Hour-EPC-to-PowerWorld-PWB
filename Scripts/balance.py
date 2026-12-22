@@ -74,7 +74,7 @@ def balance_targets(final: dict[str, pd.DataFrame], swing: float, swing_buses: C
     gen['Status_Target'] = gen['Status']
 
     load = final['Load'].iloc[0:0].copy()
-    for c in scale.SCALED['Load'] + list(scale.STATUS['Load']):
+    for c in case_tables.SCALED['Load'] + list(case_tables.STATUS['Load']):
         load[f'{c}_Target'] = load[c]
     load['P_Seed'] = pd.Series(dtype=float)
 
@@ -83,18 +83,19 @@ def balance_targets(final: dict[str, pd.DataFrame], swing: float, swing_buses: C
         df['ExclusionReason'] = ''
     return {t: df.set_index('ObjectID') for t, df in targets.items()}
 
-def prebalance_targets(targets: dict[str, pd.DataFrame], loss_change: float = 0.0, swing_change: float = 0.0) -> dict[str, pd.DataFrame] | None:
+def prebalance_targets(targets: dict[str, pd.DataFrame], epc: pd.DataFrame | None, loss_change: float = 0.0) -> dict[str, pd.DataFrame] | None:
     """
     Before scaling: moves the targets so that scaling leaves the swing where it is. The change in
     load - gen - dist gen + losses from now to the targets would otherwise land on the swing as it scales (and set off a
     midrun balance every few steps). Gens and loads count only while Closed (an Open one injects nothing, whatever its MW).
-    loss_change: estimated target losses less seed losses (loss_estimate()). swing_change: the case's own slack gens'
-    seed MW less their EPC MW (swing_epc()): the rest of the gens make that up, so the slack ends at its EPC MW.
+    loss_change: estimated target losses less seed losses (loss_estimate()). epc: swing_epc(), the case's own slack gens'
+    seed and EPC MW: the rest of the gens make up the difference, so the slack ends at its EPC MW.
     Same rule as a balance: all onto gen, one
     factor on the target MW of every included gen Closed in the target with a positive target, spread_evenly() (capped
     at MWMax); load targets are never moved. What the gens can't take stays on the swing. Returns the moved tables for
     the `runs` sheet (mw_changes()), or None if nothing moved.
     """
+    swing_change = float((epc['Seed MW'] - epc['EPC MW']).sum()) if epc is not None else 0.0
     g, l = targets['Gen'], targets['Load']
     g_in, l_in = g[scale.included(g)], l[scale.included(l)]
     on = lambda df, suffix: df['Status' + suffix] == 'Closed'
@@ -146,8 +147,7 @@ def run_correction(SimAuto: pw.SimAutoApi, run: scale.Run, label: str) -> bool:
         run.add_note(f'stopped: {e}')
         return False
 
-def balance_swing(SimAuto: pw.SimAutoApi, scaled: dict[str, pd.DataFrame] | None = None,
-                  epc: pd.DataFrame | None = None) -> list[scale.Run]:
+def balance_swing(SimAuto: pw.SimAutoApi, epc: pd.DataFrame | None, scaled: dict[str, pd.DataFrame] | None = None) -> list[scale.Run]:
     """
     With the case open: moves the swing onto the whole case's gen (see balance_targets()) until it is within
     BALANCE_TOL_MW of its goal (swing_goal(): 0 for the giant swing; the case's own slack gens at their EPC MW where
@@ -205,7 +205,7 @@ def rescale_targets(targets: dict[str, pd.DataFrame], moved: dict[str, pd.DataFr
     that keeps the balance instead of undoing it. Gen targets stay within MWMax.
     """
     gen = moved['Gen']
-    scale.rescale(targets['Gen'], gen['MWSetPoint'] / gen['MWSetPoint_Seed'], scale.SCALED['Gen'], cap=gen['MWMax'])
+    scale.rescale(targets['Gen'], gen['MWSetPoint'] / gen['MWSetPoint_Seed'], case_tables.SCALED['Gen'], cap=gen['MWMax'])
 
 def makeup_targets(final: dict[str, pd.DataFrame], targets: dict[str, pd.DataFrame], swing_buses: Collection[int],
                    skip: AbstractSet[str] = frozenset(), nonconforming: Iterable[str] = frozenset()) -> tuple[dict[str, pd.DataFrame], dict[str, float]] | None:
@@ -252,9 +252,9 @@ def makeup_targets(final: dict[str, pd.DataFrame], targets: dict[str, pd.DataFra
     load = load[(p > 0) & load['AreaNumber'].isin(s_load.index.get_level_values('AreaNumber'))]
     p = p[load.index]
     k = (1 + load['AreaNumber'].map(s_load.droplevel('Group')) / load['AreaNumber'].map(p.groupby(load['AreaNumber']).sum())).clip(lower=0.0)
-    for c in scale.SCALED['Load']:
+    for c in case_tables.SCALED['Load']:
         load[f'{c}_Target'] = load[c] * k if c in case_tables.LOAD_P + case_tables.LOAD_Q else load[c]
-    for c in scale.STATUS['Load']:
+    for c in case_tables.STATUS['Load']:
         load[f'{c}_Target'] = load[c]
     load['P_Seed'] = p
 
@@ -284,8 +284,7 @@ def makeup(SimAuto: pw.SimAutoApi, targets: dict[str, pd.DataFrame], nonconformi
     print(f'Make-up: {run.note}.')
     return [run]
 
-def midrun_balancer(SimAuto: pw.SimAutoApi, epc: pd.DataFrame | None = None
-                    ) -> tuple[scale.AfterStep, list[scale.Run]]:
+def midrun_balancer(SimAuto: pw.SimAutoApi, epc: pd.DataFrame | None) -> tuple[scale.AfterStep, list[scale.Run]]:
     """
     Returns (after_step, runs) for scale.iterate_to_gen_load_targets(). After each step, if the swing is outside
     its band, moves it onto the whole case's gen (balance_targets()), and keeps that in the scaling still to come

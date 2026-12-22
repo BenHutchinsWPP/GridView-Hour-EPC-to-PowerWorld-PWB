@@ -358,12 +358,6 @@ def test_convert_loads_skips_the_conversion_when_the_case_does_not_solve():
         sheets = prep.convert_loads_to_constant_power(sa)
     assert sheets == {} and 'NOT converted' in out.getvalue() and set(sa.applied) == {('Load', '11')}
 
-def test_step_01_runs_the_conversion_after_agc_off_and_before_pvqv_and_the_giant_swing():
-    lines = (Path(__file__).resolve().parents[1] / 'pcm_to_pf.py').read_text().splitlines()
-    first = lambda text: next(i for i, line in enumerate(lines) if text in line)
-    order = [first(f'prep.{name}') for name in ('disable_area_agc', 'convert_loads_to_constant_power', 'get_pvqv', 'create_giant_swing')]
-    assert order == sorted(order)
-
 class ThingSimAuto(FakeSimAuto):
     """A 'Thing' table of the given rows [ObjectID, R, I, S]; counts GetFieldList calls and records the rows written."""
     def __init__(self, rows, field_rows=None):

@@ -8,7 +8,7 @@ from pathlib import Path
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from Scripts import hour, pw, scale, settings
+from Scripts import case_tables, hour, pw, seed, settings
 
 # Field types by table, as PowerWorld's GetFieldList reports them: the types the code's field lists used to declare.
 # A location-suffixed field (e.g. 'BusIsStarBus:1') is listed by its base name.
@@ -43,7 +43,7 @@ FIELD_TYPES: dict[str, dict[str, str]] = {
         'ObjectID': 'String', 'MvarNom': 'Real', 'Status': 'String', 'Vpu': 'Real',
     },
     'Branch': {
-        'ObjectID': 'String', 'Status': 'String', 'BranchVpuHigh': 'Real', 'BranchVpuLow': 'Real', 'BusNumFrom': 'Integer',
+        'ObjectID': 'String', 'NomkVFrom': 'Real', 'NomkVTo': 'Real', 'Tap': 'Real', 'Status': 'String', 'BranchVpuHigh': 'Real', 'BranchVpuLow': 'Real', 'BusNumFrom': 'Integer',
         'BusNumTo': 'Integer', 'Circuit': 'String', 'BranchDeviceType': 'String', 'ConsolidateAllow': 'String',
         'OpenOrCloseBreakersAllow': 'String', 'StatusNormal': 'String', 'ByPass': 'String', 'MeteredBus': 'String',
         'R': 'Real', 'X': 'Real', 'B': 'Real', 'G': 'Real', 'LineLength': 'Real', 'Monitor': 'String', 'LimitSet': 'String',
@@ -139,7 +139,7 @@ class FakeSimAuto:
         values = {'Vpu': '1.0', 'IslandNumber': '1', 'BusIsStarBus:1': 'NO', 'BusNomVolt': '230'}
         return ('', [[str(n) if f in ('Busnum', 'Number') else values.get(f, '0') for f in fields] for n in (1, 2)])
 
-LOAD_P_ALL = scale.SCALED['Load']
+LOAD_P_ALL = case_tables.SCALED['Load']
 
 def targets_df(**cols):
     df = pd.DataFrame(cols).set_index('ObjectID')
@@ -255,6 +255,17 @@ def hour_files(folder: Path, mode: str = 'area', **changes) -> tuple[hour.HourSe
                           pw_fp=pw_fp, pvqv_fp=folder / 'pvqv.csv', dummy_bus_fp=folder / 'DummyBus.aux')
     return s, gv_fp, out_fp
 
+def seed_files(folder: Path, mode: str = 'area', **changes) -> seed.SeedSettings:
+    """Step 01's folders in `folder` (Seed/seed.pwb, HourEPCs/h1.epc, Prepared/), and its settings: RUN_DEFAULTS in `mode`, with `changes`."""
+    dirs: dict[str, Any] = {name: folder / d for name, d in (('seed_dir', 'Seed'), ('gv_dir', 'HourEPCs'), ('prepared_dir', 'Prepared'))}
+    for d in dirs.values():
+        d.mkdir()
+    (dirs['seed_dir'] / 'seed.pwb').write_text('seed')
+    (dirs['gv_dir'] / 'h1.epc').write_text('')
+    assert set(changes) <= set(seed.RUN_KEYS), changes
+    run: dict[str, Any] = {**settings.RUN_DEFAULTS, 'mode': mode, **changes}
+    return seed.SeedSettings(**{k: run[k] for k in seed.RUN_KEYS}, **dirs)
+
 def load_step_02(folder: Path, mode: str) -> Any:
     """A fresh pcm_to_pf.py, pointed at `folder`. SimAuto isn't connected: no win32com needed."""
     spec = importlib.util.spec_from_file_location('step_02', Path(__file__).resolve().parents[1] / 'pcm_to_pf.py')
@@ -264,8 +275,6 @@ def load_step_02(folder: Path, mode: str) -> Any:
     spec.loader.exec_module(step)           # Loads settings.toml: the owner's choices must not reach the tests.
     restore_settings(saved)
     step.run = dict(settings.RUN_DEFAULTS, mode=mode)
-    s, gv_fp, out_fp = hour_files(folder, mode)
-    step.gv_dir, step.out_dir = gv_fp.parent, out_fp.parent
-    step.pw_fp, step.pvqv_fp, step.dummy_bus_fp = s.pw_fp, s.pvqv_fp, s.dummy_bus_fp
-    step.seed_dir, step.prep_stamp_fp = folder / 'Seed', folder / 'Prepared_Settings.json'
+    _, gv_fp, out_fp = hour_files(folder, mode)
+    step.gv_dir, step.out_dir, step.seed_dir, step.prepared_dir = gv_fp.parent, out_fp.parent, folder / 'Seed', folder
     return step

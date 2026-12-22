@@ -18,7 +18,7 @@ from pathlib import Path
 import multiprocessing as mp
 import numpy as np
 import pandas as pd
-from . import prep, pw
+from . import case_tables, prep, pw
 
 # Called after each scaling step with (SimAuto, targets, progress): returns a cap on the next step's size, or None.
 AfterStep = Callable[[pw.SimAutoApi, dict[str, pd.DataFrame], int], int | None]
@@ -43,20 +43,12 @@ MAX_WORKERS = None              # Parallel PowerWorld instances for gen target t
 
 STATCOM_ID = 'SC'   # ID of STATCOMs added during scaling.
 
-# ------------------ Gen & load definitions ------------------
-# Per table: each status field, and the MW/Mvar fields which must be 0 while it is Open.
-STATUS = {
-    'Gen': {'Status': ['MWSetPoint']},
-    'Load': {'Status': ['SMW', 'SMvar', 'IMW', 'IMvar', 'ZMW', 'ZMvar', 'DistMWInput', 'DistMvarInput'], 'DistStatus': ['DistMWInput', 'DistMvarInput']},
-}
-# The fields which get scaled.
-SCALED = {table: statuses['Status'] for table, statuses in STATUS.items()}
 # The (MW, Mvar) fields used to estimate voltage change from PVQV sensitivities.
 PVQV_FIELDS = {'Gen': ('MWSetPoint', None), 'Load': ('SMW', 'SMvar')}
 
 def write_fields(table: str) -> list[str]:
     """The fields written back to PowerWorld."""
-    return ['BusNum', 'ID', *STATUS[table], *SCALED[table]]
+    return ['BusNum', 'ID', *case_tables.STATUS[table], *case_tables.SCALED[table]]
 
 def included(df: pd.DataFrame) -> pd.Series:
     return df['ExclusionReason'] == ''
@@ -128,7 +120,7 @@ def report_gen_load_balance(targets: dict[str,pd.DataFrame]) -> pd.DataFrame:
         gen_on, load_on = gen_df['Status' + suffix] == 'Closed', load_df['Status' + suffix] == 'Closed'
         gen_mw = gen_df['MWSetPoint' + suffix].where(gen_on, 0.0).sum()
         dist_mw = load_df['DistMWInput' + suffix].where(load_on & (load_df['DistStatus' + suffix] == 'Closed'), 0.0).sum()
-        load_mw = sum(load_df[c + suffix].where(load_on, 0.0).sum() for c in ('SMW', 'IMW', 'ZMW'))
+        load_mw = sum(load_df[c + suffix].where(load_on, 0.0).sum() for c in case_tables.LOAD_P)
         return [gen_mw, dist_mw, load_mw, gen_mw + dist_mw - load_mw]
 
     total_delta_df = pd.DataFrame(
@@ -202,7 +194,7 @@ def close_all_related_gen_load(SimAuto: pw.SimAutoApi, targets: dict[str, pd.Dat
     for table, df in targets.items():
         new_df = df[included(df)].copy()
         changed = pd.Series(False, index=new_df.index)
-        for status, zeroed in STATUS[table].items():
+        for status, zeroed in case_tables.STATUS[table].items():
             to_close = (new_df[status] == 'Open') & (new_df[f'{status}_Target'] == 'Closed')
             new_df.loc[to_close, zeroed] = 0.0
             new_df.loc[to_close, status] = 'Closed'
@@ -221,8 +213,8 @@ def set_gen_load_status(SimAuto: pw.SimAutoApi, targets: dict[str, pd.DataFrame]
     for table in ('Load', 'Gen'):
         df = targets[table]
         new_df = df[included(df)]
-        new_df = new_df.assign(**{s: new_df[f'{s}_Target'] for s in STATUS[table]})
-        changed = pd.concat([new_df[s] != df.loc[new_df.index, s] for s in STATUS[table]], axis=1).any(axis=1)
+        new_df = new_df.assign(**{s: new_df[f'{s}_Target'] for s in case_tables.STATUS[table]})
+        changed = pd.concat([new_df[s] != df.loc[new_df.index, s] for s in case_tables.STATUS[table]], axis=1).any(axis=1)
         new_df = new_df[changed]
         if len(new_df):
             print(f'{label}: {len(new_df)} {table.lower()}s change status')
@@ -231,14 +223,14 @@ def set_gen_load_status(SimAuto: pw.SimAutoApi, targets: dict[str, pd.DataFrame]
 def mark_start(targets: dict[str, pd.DataFrame]) -> None:
     """Records where scaling starts from. Call after close_all_related_gen_load(), which changes MW/Mvar."""
     for table, df in targets.items():
-        for c in SCALED[table]:
+        for c in case_tables.SCALED[table]:
             df[f'{c}_Start'] = df[c]
         df['Progress'] = 0
 
 def at_progress(table: str, df: pd.DataFrame, progress: int | pd.Series) -> pd.DataFrame:
     """Rows of df, with scaled fields moved to `progress` (in 1/RESOLUTION units) of the way from start to target."""
     new_df = df.assign(Progress=progress)
-    for c in SCALED[table]:
+    for c in case_tables.SCALED[table]:
         new_df[c] = df[f'{c}_Start'] + (df[f'{c}_Target'] - df[f'{c}_Start']) * new_df['Progress'] / RESOLUTION
     return new_df
 

@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 import pandas as pd
 from helpers import gens, load_step_02, loads, saved_settings
-from Scripts import area, hydro, settings
+from Scripts import area, hydro, seed, settings
 
 def _share(target, cap, picked):
     return target / sum(cap[i] for i in picked)
@@ -195,9 +195,8 @@ def test_hydro_settings_are_checked():
 def test_hydro_file_is_checked_before_any_hour():
     with saved_settings(), tempfile.TemporaryDirectory() as d:
         step = load_step_02(Path(d), 'area')
-        step.pw_fp.parent.mkdir(exist_ok=True)
-        step.pw_fp.write_text('prepared')
-        step.prep_stamp_fp.write_text(json.dumps(step.prep_stamp()))
+        s = step.seed_settings()
+        s.stamp_fp.write_text(json.dumps(seed.prep_stamp(s)))
         hydro.MODE, hydro.FILE = 'site', str(Path(d) / 'missing.csv')
         for text, words in ((None, 'needs its priority file'), ('Number of Bus,ID,Site\n', 'Priority Order')):
             if text is not None:

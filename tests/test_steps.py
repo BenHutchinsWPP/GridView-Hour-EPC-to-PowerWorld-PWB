@@ -1,5 +1,5 @@
 """
-Tests for hour.py (scale_hour) and pcm_to_pf.py: merge, main, workers, progress and Prepared_Settings. Needs no PowerWorld.
+Tests for seed.py (step 01), hour.py (scale_hour) and pcm_to_pf.py: merge, main, workers, progress and Prepared_Settings. Needs no PowerWorld.
     python tests/test_steps.py      (all tests: python tests/run.py [name part])
 """
 import contextlib
@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Any
 import numpy as np
 import pandas as pd
-from helpers import cell, FakeSimAuto, SwingSimAuto, gens, hour_files, load_step_02, loads, module_settings, restore_settings, saved_settings, swing_case
-from Scripts import hour, parallel, pw, prep, scale, balance, hour_log, topology, case_tables, area_gen
+from helpers import cell, FakeSimAuto, SwingSimAuto, gens, hour_files, load_step_02, loads, module_settings, restore_settings, saved_settings, seed_files, swing_case
+from Scripts import hour, parallel, pw, prep, scale, seed, balance, hour_log, topology, case_tables, area_gen
 
 class CaseSimAuto(SwingSimAuto):
     """SwingSimAuto which also opens and saves cases: `cases` maps a file name to its (gen, load) tables."""
@@ -255,16 +255,7 @@ def test_hour_row_counts_only_statcoms_which_stayed_closed():
 def test_step_01_runs_to_the_end_and_carries_on_when_its_workbooks_are_locked():
     gen, load = two_cases()
     with saved_settings(), tempfile.TemporaryDirectory() as d:
-        step = load_step_02(Path(d), 'area')
-        step.run.update(compute_pvqv=False, adjust_seed_shunts=False, gen_terminal_voltage_control=False)   # Not supported by the fakes.
-        prepared = Path(d) / 'Prepared'
-        prepared.mkdir()
-        step.prepared_dir = prepared
-        step.pw_fp, step.pvqv_fp, step.fault_fp = prepared / 'Prepared.pwb', prepared / 'pvqv.csv', prepared / 'fault_duty.csv'
-        step.dummy_bus_fp, step.prep_stamp_fp = prepared / 'DummyBus.aux', prepared / 'Prepared_Settings.json'
-        step.prep_log_fp, step.created_elements_fp = prepared / 'Prepared_Log.xlsx', prepared / 'Prepared_CreatedElements.xlsx'
-        step.seed_dir.mkdir()
-        (step.seed_dir / 'seed.pwb').write_text('')
+        s = seed_files(Path(d), compute_pvqv=False, adjust_seed_shunts=False, gen_terminal_voltage_control=False)   # Not supported by the fakes.
         sa = CaseSimAuto({'seed.pwb': (gen, load)}, slack=[99])
         closed = []
         sa.CloseCase = lambda: closed.append(1) or ('',)
@@ -274,14 +265,14 @@ def test_step_01_runs_to_the_end_and_carries_on_when_its_workbooks_are_locked():
         pw.connect = lambda: sa
         try:
             with contextlib.redirect_stdout(io.StringIO()) as out:
-                step.prepare()
-                assert step.pw_fp.exists() and step.prep_stamp_fp.exists() and step.prepared_changes() == []
-                step.pw_fp.unlink()
+                seed.prepare(s)
+                assert s.pw_fp.exists() and s.stamp_fp.exists() and seed.prepared_changes(s) == []
+                s.pw_fp.unlink()
                 pw.write_excel = locked
-                step.prepare()                                  # The log cannot be written: still prepared.
+                seed.prepare(s)                                 # The log cannot be written: still prepared.
         finally:
             pw.connect, pw.write_excel = real_connect, real_write
-        assert step.pw_fp.exists() and step.prepared_changes() == [] and len(closed) == 2
+        assert s.pw_fp.exists() and seed.prepared_changes(s) == [] and len(closed) == 2
         assert 'WARNING: could not write Prepared_Log.xlsx' in out.getvalue()
 
 def test_step_01_topology_mode_carries_on_when_its_created_elements_workbook_is_locked():
@@ -294,25 +285,22 @@ def test_step_01_topology_mode_carries_on_when_its_created_elements_workbook_is_
     fakes = {'create_dummy_bus_aux': lambda *a: None, 'open_gv_case': lambda *a: None, 'get_case_data': lambda *a: {},
              'create_missing_elements': lambda *a: {}, 'fix_transformer_taps': reached}      # The step after the workbook.
     with saved_settings(), tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out:
-        step = load_step_02(Path(d), 'topology')
-        step.prepared_dir, step.created_elements_fp = Path(d), Path(d) / 'Prepared_CreatedElements.xlsx'
-        step.seed_dir.mkdir()
-        (step.seed_dir / 'seed.pwb').write_text('')
+        s = seed_files(Path(d), 'topology')
         gen, load = two_cases()
-        real = {name: getattr(step.topology, name) for name in fakes}
+        real = {name: getattr(topology, name) for name in fakes}
         real_connect, real_write = pw.connect, pw.write_excel
         pw.connect, pw.write_excel = lambda: CaseSimAuto({'seed.pwb': (gen, load)}, slack=[99]), locked
         try:
             for name, f in fakes.items():
-                setattr(step.topology, name, f)
-            step.prepare()
+                setattr(topology, name, f)
+            seed.prepare(s)
             assert False
         except Reached:
             pass
         finally:
             pw.connect, pw.write_excel = real_connect, real_write
             for name, f in real.items():
-                setattr(step.topology, name, f)
+                setattr(topology, name, f)
         assert 'WARNING: could not write Prepared_CreatedElements.xlsx' in out.getvalue()
 
 def test_merge_reports_merges_hour_logs():
@@ -417,7 +405,7 @@ def test_step_02_estimates_losses_and_clears_untouched_dist_gen():
         sa.losses, sa.count_dist = {1: 10.0}, True
         moves = []
         real = balance.prebalance_targets
-        balance.prebalance_targets = lambda t, loss_change=0.0, **k: moves.append(loss_change) or real(t, loss_change, **k)
+        balance.prebalance_targets = lambda t, epc, loss_change: moves.append(loss_change) or real(t, epc, loss_change)
         try:
             hour.scale_hour(sa, gv_fp, out_fp, s)
         finally:
@@ -459,7 +447,7 @@ def test_step_02_excludes_units_outside_the_main_island_before_the_prebalance():
         seen = []
         real_pb, real_write = balance.prebalance_targets, pw.write_excel
         plans = []
-        balance.prebalance_targets = lambda t, loss_change=0.0, **k: seen.append(t['Gen'].loc['h1', 'ExclusionReason']) or real_pb(t, loss_change, **k)
+        balance.prebalance_targets = lambda t, epc, loss_change: seen.append(t['Gen'].loc['h1', 'ExclusionReason']) or real_pb(t, epc, loss_change)
         pw.write_excel = lambda fp, sheets: plans.append({k: v.copy() for k, v in sheets.items()}) or real_write(fp, sheets)
         try:
             hour.scale_hour(sa, gv_fp, out_fp, s)
@@ -520,7 +508,7 @@ def test_step_02_stops_clearly_when_topology_mode_has_no_dummy_bus_file():
             assert False
         except SystemExit as e:
             assert 'DummyBus.aux' in str(e) and 'topology mode' in str(e)
-        step.dummy_bus_fp.write_text('')
+        step.seed_settings().dummy_bus_fp.write_text('')
         step.check_inputs()
 
 def step_02_hour_with_a_failure(fail_balance=False, fail_distgen=False):
@@ -582,31 +570,34 @@ def test_main_runs_the_steps_asked_for_and_skips_a_prepared_seed():
     with saved_settings(), tempfile.TemporaryDirectory() as d:
         step = load_step_02(Path(d), 'area')
         calls = []
-        def prepare():
+        def prepare(s):
             calls.append('prepare')
-            step.pw_fp.write_text('')
-            step.prep_stamp_fp.write_text(json.dumps(step.prep_stamp()))
-        step.prepare = prepare
+            s.pw_fp.write_text('')
+            s.stamp_fp.write_text(json.dumps(seed.prep_stamp(s)))
+        real, seed.prepare = seed.prepare, prepare
         step.scale_hours = lambda workers: calls.append(('scale', workers))
         step.merge = lambda out_dir: calls.append('merge')
-        step.pw_fp.unlink()
-        with contextlib.redirect_stdout(io.StringIO()):
-            step.main([])                                   # [run] steps and workers.
-            assert calls == ['prepare', ('scale', 1), 'merge']
-            calls.clear()                                   # Prepared from these settings: step 01 skipped.
-            step.run['workers'] = 3
-            step.main(['merge', 'scale'])
-            assert calls == [('scale', 3), 'merge']
-            calls.clear()
-            step.main(['prepare'])
-            assert calls == []
-            for bad in (['bogus'], ['--workers', '3']):        # Workers: settings.toml only.
-                try:
-                    with contextlib.redirect_stderr(io.StringIO()):
-                        step.main(bad)
-                    assert False, bad
-                except SystemExit:
-                    pass
+        step.seed_settings().pw_fp.unlink()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                step.main([])                                   # [run] steps and workers.
+                assert calls == ['prepare', ('scale', 1), 'merge']
+                calls.clear()                                   # Prepared from these settings: step 01 skipped.
+                step.run['workers'] = 3
+                step.main(['merge', 'scale'])
+                assert calls == [('scale', 3), 'merge']
+                calls.clear()
+                step.main(['prepare'])
+                assert calls == []
+                for bad in (['bogus'], ['--workers', '3']):        # Workers: settings.toml only.
+                    try:
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            step.main(bad)
+                        assert False, bad
+                    except SystemExit:
+                        pass
+        finally:
+            seed.prepare = real
 
 def test_scale_hours_skips_done_hours_and_hands_the_rest_to_the_workers():
     with saved_settings(), tempfile.TemporaryDirectory() as d:
@@ -652,12 +643,12 @@ def test_serial_and_worker_hand_the_hour_the_same_settings():
         # A value of its own for each: a setting dropped, fixed or taken from another one shows.
         settings: Any = dict(mode='topology', case_format='PWB99', pretest_gens='pretest', use_pvqv='pvqv', balance_swing='balance')
         step.run.update(settings, compute_pvqv=True)
-        step.pw_fp, step.pvqv_fp, step.dummy_bus_fp = Path(d) / 'a.pwb', Path(d) / 'b.csv', Path(d) / 'c.aux'
-        for fp in (step.pw_fp, step.pvqv_fp, step.dummy_bus_fp):
+        paths: Any = dict(pw_fp=Path(d) / 'Prepared.pwb', pvqv_fp=Path(d) / 'pvqv.csv', dummy_bus_fp=Path(d) / 'DummyBus.aux')
+        for fp in paths.values():
             fp.write_text('')
         (step.gv_dir / 'h2.epc').write_text('')         # Two hours: enough for two workers.
-        step.prep_stamp_fp.write_text(json.dumps(step.prep_stamp()))
-        want = hour.HourSettings(**settings, pw_fp=Path(d) / 'a.pwb', pvqv_fp=Path(d) / 'b.csv', dummy_bus_fp=Path(d) / 'c.aux')
+        step.seed_settings().stamp_fp.write_text(json.dumps(seed.prep_stamp(step.seed_settings())))
+        want = hour.HourSettings(**settings, **paths)
         got = []
         def one_worker(todo, workers, s, out_dir):
             gv_fp, out_fp = todo[0]
@@ -679,60 +670,66 @@ def test_step_01_is_redone_when_prepared_pwb_was_made_from_other_settings():
         step.seed_dir.mkdir()
         (step.seed_dir / 'seed.pwb').write_text('seed')
         runs = []
-        def prepare():
-            runs.append(step.run['mode'])
-            step.pw_fp.write_text('prepared')
-            step.prep_stamp_fp.write_text(json.dumps(step.prep_stamp()))
-        step.prepare = prepare
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            assert step.prepared_changes() == ['no Prepared_Settings.json records what it was made from']
-            step.check_inputs()                             # An old Prepared.pwb without a record: a warning only.
-            step.prepare_if_needed()                        # ...but step 01 redoes it.
-            assert runs == ['area'] and step.prepared_changes() == []
-            step.prepare_if_needed()                        # The same settings: skipped.
-            assert runs == ['area']
-            step.check_inputs()
-            (step.out_dir / 'h1.pwb').write_text('')
-            step.run['mode'] = 'topology'                  # Switching modes is one line in settings.toml.
-            changes = step.prepared_changes()
-            assert any(c.startswith("mode: 'area' -> 'topology'") for c in changes) and any(c.startswith('epcs') for c in changes)
-            try:
-                step.check_inputs()                         # Scale alone on a stale Prepared.pwb: stops.
-                assert False
-            except SystemExit as e:
-                assert 'other settings' in str(e)
-            step.prepare_if_needed()
-            assert runs == ['area', 'topology'] and step.prepared_changes() == []
-            assert '1 hours in' in out.getvalue()           # The hours scaled from the old one are pointed out.
-            prep.SHUNT_VLOW = 0.9                           # A [prep] setting...
-            assert any(c.startswith('prep:') for c in step.prepared_changes())
-            prep.SHUNT_VLOW = 0.92
-            (step.seed_dir / 'seed.pwb').write_text('a new seed')    # ...or the seed changed.
-            assert any(c.startswith('seed:') for c in step.prepared_changes())
+        def prepare(s):
+            runs.append(s.mode)
+            s.pw_fp.write_text('prepared')
+            s.stamp_fp.write_text(json.dumps(seed.prep_stamp(s)))
+        real, seed.prepare = seed.prepare, prepare
+        changes_now = lambda: seed.prepared_changes(step.seed_settings())
+        prepare_if_needed = lambda: seed.prepare_if_needed(step.seed_settings(), step.out_dir)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                assert changes_now() == ['no Prepared_Settings.json records what it was made from']
+                step.check_inputs()                             # An old Prepared.pwb without a record: a warning only.
+                prepare_if_needed()                             # ...but step 01 redoes it.
+                assert runs == ['area'] and changes_now() == []
+                prepare_if_needed()                             # The same settings: skipped.
+                assert runs == ['area']
+                step.check_inputs()
+                (step.out_dir / 'h1.pwb').write_text('')
+                step.run['mode'] = 'topology'                  # Switching modes is one line in settings.toml.
+                changes = changes_now()
+                assert any(c.startswith("mode: 'area' -> 'topology'") for c in changes) and any(c.startswith('epcs') for c in changes)
+                try:
+                    step.check_inputs()                         # Scale alone on a stale Prepared.pwb: stops.
+                    assert False
+                except SystemExit as e:
+                    assert 'other settings' in str(e)
+                prepare_if_needed()
+                assert runs == ['area', 'topology'] and changes_now() == []
+                assert '1 hours in' in out.getvalue()           # The hours scaled from the old one are pointed out.
+                prep.SHUNT_VLOW = 0.9                           # A [prep] setting...
+                assert any(c.startswith('prep:') for c in changes_now())
+                prep.SHUNT_VLOW = 0.92
+                (step.seed_dir / 'seed.pwb').write_text('a new seed')    # ...or the seed changed.
+                assert any(c.startswith('seed:') for c in changes_now())
+        finally:
+            seed.prepare = real
 
 def test_step_01_is_redone_when_an_epc_is_replaced_under_the_same_name():
     with saved_settings(), tempfile.TemporaryDirectory() as d:
-        step = load_step_02(Path(d), 'topology')
-        step.prep_stamp_fp.write_text(json.dumps(step.prep_stamp()))
-        assert step.prepared_changes() == []
-        (step.gv_dir / 'h1.epc').write_text('a new export of the same hour')
-        changes = step.prepared_changes()
+        s = seed_files(Path(d), 'topology')
+        s.pw_fp.write_text('')
+        s.stamp_fp.write_text(json.dumps(seed.prep_stamp(s)))
+        assert seed.prepared_changes(s) == []
+        (s.gv_dir / 'h1.epc').write_text('a new export of the same hour')
+        changes = seed.prepared_changes(s)
         assert len(changes) == 1 and changes[0].startswith('epcs: 1 ') and 'h1.epc' in changes[0]
-        old = step.prep_stamp()
+        old = seed.prep_stamp(s)
         old['epcs'] = ['h1.epc']                            # A record from before sizes and times: redone once.
-        step.prep_stamp_fp.write_text(json.dumps(old))
-        assert len(step.prepared_changes()) == 1
+        s.stamp_fp.write_text(json.dumps(old))
+        assert len(seed.prepared_changes(s)) == 1
 
 def test_step_01_deletes_the_old_files_only_once_it_can_start():
     with saved_settings(), tempfile.TemporaryDirectory() as d:
-        step = load_step_02(Path(d), 'area')
-        step.seed_dir.mkdir()
-        old = (step.pw_fp, step.prep_stamp_fp, step.pvqv_fp)
+        s = seed_files(Path(d))
+        (s.seed_dir / 'seed.pwb').unlink()
+        old = (s.pw_fp, s.stamp_fp, s.pvqv_fp)
         for fp in old:
             fp.write_text('{}')
         def redo():
             try:
-                step.prepare_if_needed()
+                seed.prepare_if_needed(s, Path(d))
                 assert False
             except (SystemExit, pw.SimAutoError) as e:
                 return str(e)
@@ -744,7 +741,7 @@ def test_step_01_deletes_the_old_files_only_once_it_can_start():
         try:
             with contextlib.redirect_stdout(io.StringIO()):
                 assert 'No PowerWorld PWB' in redo() and all(fp.exists() for fp in old)
-                (step.seed_dir / 'seed.pwb').write_text('seed')
+                (s.seed_dir / 'seed.pwb').write_text('seed')
                 pw.connect = no_seat
                 assert 'no free' in redo() and all(fp.exists() for fp in old)
                 pw.connect, pw.open_case = FakeSimAuto, does_not_open
@@ -755,7 +752,7 @@ def test_step_01_deletes_the_old_files_only_once_it_can_start():
 def test_step_02_refuses_pvqv_left_by_an_older_seed():
     with saved_settings(), tempfile.TemporaryDirectory() as d:
         step = load_step_02(Path(d), 'area')
-        step.pvqv_fp.write_text('')
+        step.seed_settings().pvqv_fp.write_text('')
         step.run.update(use_pvqv=True, compute_pvqv=False)
         with contextlib.redirect_stdout(io.StringIO()):
             try:
@@ -880,28 +877,21 @@ def test_write_excel_leaves_the_old_workbook_when_it_fails():
 
 @contextlib.contextmanager
 def step_01(mode='area', slack=(99,), **changes):
-    """(step, sa, printed) ready for step.prepare() on two_cases()' seed, without the steps the fakes don't support."""
+    """(settings, sa, printed) ready for seed.prepare() on two_cases()' seed, without the steps the fakes don't support."""
     with saved_settings(), tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out:
-        step = load_step_02(Path(d), mode)
-        step.run.update(compute_pvqv=False, adjust_seed_shunts=False, gen_terminal_voltage_control=False, **changes)
-        step.prepared_dir = Path(d) / 'Prepared'
-        step.prepared_dir.mkdir()
-        for name in ('fault_fp', 'prep_log_fp', 'created_elements_fp'):
-            setattr(step, name, step.prepared_dir / getattr(step, name).name)
-        step.seed_dir.mkdir()
-        (step.seed_dir / 'seed.pwb').write_text('')
+        s = seed_files(Path(d), mode, **{'compute_pvqv': False, 'adjust_seed_shunts': False, 'gen_terminal_voltage_control': False, **changes})
         gen, load = two_cases()
         sa = CaseSimAuto({'seed.pwb': (gen.assign(ID='1'), load)}, slack=slack)
         real, pw.connect = pw.connect, lambda: sa
         try:
-            yield step, sa, out
+            yield s, sa, out
         finally:
             pw.connect = real
 
 def test_giant_swing_goes_on_a_main_island_bus():
     for swing_bus, slack, want in (('slack', (1, 99), 99), (99, (1, 99), 99), ('max_fault_duty', (1, 99), 99),
                                    ('slack', (1,), None), ('max_fault_duty', (98,), None), (1, (1, 99), None), (12345, (1, 99), None)):
-        with step_01(slack=slack, create_giant_swing=True, swing_bus=swing_bus) as (step, sa, _):
+        with step_01(slack=slack, create_giant_swing=True, swing_bus=swing_bus) as (s, sa, _):
             sa.islands = {1: '2'}                       # A live second island, its slack bus listed first.
             if slack == (98,):
                 sa.islands = {1: '2', 3: '2', 99: '2'}      # No bus in the main island.
@@ -915,7 +905,7 @@ def test_giant_swing_goes_on_a_main_island_bus():
             prep.create_giant_swing = create
             prep.get_fault_duty = lambda SimAuto: pd.DataFrame({'BusNumber': [1, 99, 3], 'MVA': [900.0, 500.0, 100.0]})
             try:
-                step.prepare()
+                seed.prepare(s)
                 assert False
             except Done:
                 assert used == [want], (swing_bus, used)
@@ -923,6 +913,84 @@ def test_giant_swing_goes_on_a_main_island_bus():
                 assert want is None and 'main island' in str(e), (swing_bus, e)
             finally:
                 prep.create_giant_swing, prep.get_fault_duty = real
+
+def test_step_01_runs_the_conversion_after_agc_off_and_before_pvqv_and_the_giant_swing():
+    names = ('disable_area_agc', 'convert_loads_to_constant_power', 'get_pvqv', 'create_giant_swing')
+    calls = []
+    real = {name: getattr(prep, name) for name in names}
+    def spy(name):
+        result = {'convert_loads_to_constant_power': {}}.get(name, pd.DataFrame())
+        return lambda *a: calls.append(name) or result
+    try:
+        for name in names:
+            setattr(prep, name, spy(name))
+        with step_01(compute_pvqv=True, create_giant_swing=True) as (s, _, _):
+            seed.prepare(s)
+            assert s.pw_fp.exists() and s.pvqv_fp.exists()
+    finally:
+        for name, f in real.items():
+            setattr(prep, name, f)
+    assert calls == list(names)
+
+class TopoSimAuto(CaseSimAuto):
+    """CaseSimAuto for topology mode's step 01: blank where a gen/load field isn't given, branches {ObjectID: status} per case.
+    Loads it creates are only listed (Created in the saved case): they are gone when a case is opened."""
+    def __init__(self, cases, branches, slack=()):
+        super().__init__(cases, slack)
+        self.branches = branches
+
+    def OpenCase(self, fp):
+        self.branch, self.created = dict(self.branches[Path(fp).name]), []
+        return super().OpenCase(fp)
+
+    def RunScriptCommand(self, command):
+        if command.startswith('SaveData("'):
+            Path(command.split('"')[1]).write_text('<SUBDATA Bus>')
+        return super().RunScriptCommand(command)
+
+    def ChangeParametersMultipleElementRect(self, table, fields, rows):
+        if table == 'Load' and self.CreateIfNotFound:
+            self.created += [dict(zip(fields, row)) for row in rows]
+            return ('',)
+        if table == 'Branch':       # Written by ObjectID, created by Circuit.
+            self.branch.update({r.get('ObjectID', r.get('Circuit')): r['Status'] for r in (dict(zip(fields, row)) for row in rows)})
+        return super().ChangeParametersMultipleElementRect(table, fields, rows)
+
+    def SaveCase(self, fp, case_format, overwrite):
+        result = super().SaveCase(fp, case_format, overwrite)
+        self.saved[Path(fp).name].update(Branch=dict(self.branch), Created=list(self.created))
+        self.cases[Path(fp).name] = self.base['Gen'], self.table('Load')
+        self.branches[Path(fp).name] = dict(self.branch)
+        return result
+
+    def GetParametersMultipleElementRect(self, table, fields, filter_group):
+        if table == 'Branch':
+            lines = {} if "= 'Transformer'" in filter_group else self.branch
+            return ('', [[{'ObjectID': k, 'Circuit': k, 'Status': v, 'BranchDeviceType': 'Breaker' if k == 'new' else 'Line'}.get(f, '')
+                          for f in fields] for k, v in lines.items()])
+        if table in self.base:
+            return ('', self.table(table).reindex(columns=fields).fillna('').astype(str).values.tolist())
+        return super().GetParametersMultipleElementRect(table, fields, filter_group)
+
+def test_step_01_topology_mode_runs_to_the_end():
+    gen, load = two_cases()
+    x1, x2 = (loads([(name, 1, 'Closed', 10.0, 0.0, 0.0, 1.0)]).assign(BusNum=bus, NomkV=230.0, BusName='b') for name, bus in (('x1', 1), ('x2', 2)))
+    cases = {'seed.pwb': (gen, load), 'h1.epc': (gen, pd.concat([load, x1])), 'h2.epc': (gen, pd.concat([load, x1, x2]))}
+    branches = {'seed.pwb': {'a': 'Closed', 'b': 'Open'}, 'h1.epc': {'a': 'Open', 'b': 'Closed', 'new': 'Closed'}, 'h2.epc': {}}
+    with step_01('topology', create_giant_swing=False) as (s, _, _):
+        (s.gv_dir / 'h2.epc').write_text('')
+        sa = TopoSimAuto(cases, branches, slack=(99,))
+        pw.connect = lambda: sa                     # step_01() puts the real one back.
+        seed.prepare(s)
+        assert list(sa.saved) == ['01_create_missing_elements.pwb', '02_fix_transformer_taps.pwb', '03_set_branch_statuses.pwb',
+                                  '04_convert_loads.pwb', '05_disable_area_agc.pwb', 'Prepared.pwb']
+        assert s.dummy_bus_fp.read_text() == '<SUBDATA BusRenumber>' and seed.prepared_changes(s) == []
+        log = pd.read_excel(s.prepared_dir / 'Prepared_Log.xlsx', sheet_name=None)
+    assert [row['SMW'] for row in sa.saved['01_create_missing_elements.pwb']['Created']] == ['10.0']    # The first EPC's x1.
+    prepared = sa.saved['Prepared.pwb']
+    assert prepared['Branch'] == {'a': 'Open', 'b': 'Closed', 'new': 'Closed'}      # The first EPC's statuses; a created branch's whatever its type.
+    assert [(row['BusNum'], row['Status'], row['SMW']) for row in prepared['Created']] == [('1', 'Open', '0'), ('2', 'Open', '0')]    # Every EPC's XN loads.
+    assert prepared['Load'].loc['l1', 'DistStatus'] == 'Open' and len(log['branch_st_targets']) == 3 and len(log['distgen_loads']) == 2
 
 def test_step_01_topology_mode_stops_at_an_unsolved_seed_and_or_one_unsolved_by_the_new_elements():
     calls = []
@@ -940,20 +1008,19 @@ def test_step_01_topology_mode_stops_at_an_unsolved_seed_and_or_one_unsolved_by_
     try:
         for name, f in fakes.items():
             setattr(topology, name, f)
-        with step_01("topology") as (step, sa, _):
+        with step_01("topology") as (s, sa, _):
             sa.diverged = lambda: True
             try:
-                step.prepare()
+                seed.prepare(s)
                 assert False
             except SystemExit as e:
                 assert 'The seed case does not solve' in str(e) and calls == []
         for bad, want in (({'t1'}, ['aux']), ((), ['aux', 'created'])):
             calls.clear()
-            with step_01("topology") as (step, sa, _):
-                step.write_prep_excel = lambda *a: None
+            with step_01("topology") as (s, sa, _):
                 sa.bad = set(bad)
                 try:
-                    step.prepare()
+                    seed.prepare(s)
                     assert False
                 except SystemExit as e:
                     assert bad and 'missing elements' in str(e), e

@@ -7,7 +7,7 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 import pandas as pd
-from . import islands, pw, scale
+from . import case_tables, islands, pw, scale
 from .swing import SWING_ID, slack_buses, swing_epc
 
 # ------------------ Tuning thresholds ------------------
@@ -444,10 +444,10 @@ def set_branch_statuses(SimAuto: pw.SimAutoApi, left_case_dict: CaseDict, right_
 
 # ------------------ Targets (step 02) ------------------
 TARGET_FIELDS = {
-    table: ['ObjectID', 'BusNum', 'BusName', 'NomkV', 'ID', *scale.STATUS[table], *scale.SCALED[table],
+    table: ['ObjectID', 'BusNum', 'BusName', 'NomkV', 'ID', *case_tables.STATUS[table], *case_tables.SCALED[table],
             # Gens: the swing balances raise them up to MWMax, spread by area & GenType like area mode.
             *(['MW', 'MWMin', 'MWMax', 'AreaNumber', 'UnitTypeCode', 'FuelTypeCode'] if table == 'Gen' else [])]
-    for table in scale.STATUS
+    for table in case_tables.STATUS
 }
 
 EPC_ONLY_COLUMNS = ['Table', 'ObjectID', 'BusNum', 'BusName', 'ID', 'MW']
@@ -499,27 +499,25 @@ def build_targets(gv: dict[str,pd.DataFrame], case: dict[str,pd.DataFrame], swin
     The swing is never scaled: the giant swing, and any gen on swing_buses (the slack bus). The solution sets their MW.
     """
     targets = {}
-    for table, statuses in scale.STATUS.items():
+    for table, statuses in case_tables.STATUS.items():
         gv_df = gv[table]
         if table == 'Load':
             # GridView uses constant power (SMW/SMvar) only. Its I, Z and distributed generation are ignored (left in the
             # load table at seed-case values): target them 0 / Open.
-            gv_df = gv_df.assign(IMW=0.0, IMvar=0.0, ZMW=0.0, ZMvar=0.0, DistStatus='Open', DistMWInput=0.0, DistMvarInput=0.0)
+            gv_df = gv_df.assign(DistStatus='Open', **dict.fromkeys(case_tables.NOT_CONSTANT_POWER, 0.0))
 
-        fields = [*statuses, *scale.SCALED[table]]
+        fields = [*statuses, *case_tables.SCALED[table]]
         df = case[table].merge(gv_df[['ObjectID', *fields]], on='ObjectID', how='left', suffixes=('', '_Target'))
-        for f in fields:
-            df[f'{f}_Seed'] = df[f]
+        case_tables.mark_seed(df, table)
 
         # Elements which aren't in the GridView hour are opened.
-        df = df.fillna({**{f'{s}_Target': 'Open' for s in statuses}, **{f'{c}_Target': 0.0 for c in scale.SCALED[table]}})
+        df = df.fillna({**{f'{s}_Target': 'Open' for s in statuses}, **{f'{c}_Target': 0.0 for c in case_tables.SCALED[table]}})
 
         # Anything open, now or in the target, is at 0 MW / 0 Mvar.
         for suffix in ('', '_Target'):
             for status, zeroed in statuses.items():
                 df.loc[df[status + suffix] == 'Open', [c + suffix for c in zeroed]] = 0.0
 
-        df['ExclusionReason'] = ''
         targets[table] = df.set_index('ObjectID')
 
     gen_df = targets['Gen']

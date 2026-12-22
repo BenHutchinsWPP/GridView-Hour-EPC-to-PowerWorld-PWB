@@ -203,7 +203,7 @@ def test_load_units_are_area_load_keyed_ones_set_to_the_epc():
     # The pre-balance never moves them, and a make-up counts a motor's shortfall as load shortfall.
     t = dict(targets)
     t['Gen'] = g.assign(MWMax=500.0)
-    moved = balance.prebalance_targets(t, loss_change=60.0)
+    moved = balance.prebalance_targets(t, None, loss_change=60.0)
     assert moved is not None and moved['Gen'].index.tolist() == ['t1']
     g2 = g.copy()
     g2['ExclusionReason'] = np.where(g2.index == 'm2', 'Scale diverged', '')
@@ -518,7 +518,7 @@ def test_nonconforming_loads_are_left_alone():
     with saved_settings():
         area_load.SCALE_NONCONFORMING = True
         targets, reports = area.build_targets({'Load': epc, 'Gen': gens([])}, {'Load': case, 'Gen': gens([])})
-        assert targets['Load']['SMW_Target'].sum() == 1050 and reports['nonconforming'] == set() and not targets['Load']['Nonconforming'].any()
+        assert targets['Load']['SMW_Target'].sum() == 1050 and reports['nonconforming'] == set()
 
 def test_build_targets_leaves_slack_bus_gens_out_of_both_cases():
     # Identical cases: the slack-bus unit's 300 MW is not loaded onto g1, and the area still matches by key.
@@ -535,7 +535,7 @@ def test_nonconforming_is_decided_by_key():
     targets, reports = area.build_targets({'Load': epc, 'Gen': gens([])}, {'Load': case, 'Gen': gens([])})
     t = targets['Load']
     assert t.index.tolist() == ['l1', 'l2'] and t.loc['l1', 'SMW_Target'] == 100 and t.loc['l2', 'SMW_Target'] == 900
-    assert t['Method'].tolist() == ['Key', 'EPC 1:1'] and t['Nonconforming'].tolist() == [False, True]
+    assert t['Method'].tolist() == ['Key', 'EPC 1:1']
     assert reports['nonconforming'] == {'l2'}
     r = reports['area_load'].iloc[0]
     assert (r['Target MW'], r['Planned MW']) == (100, 100)
@@ -781,7 +781,7 @@ def test_prebalance_moves_by_the_one_to_one_loads_change():
     epc = loads([('l1', 1, 'Closed', 200.0, 0.0, 0.0, 0.0), ('ss', 1, 'Closed', 150.0, 0.0, 0.0, 0.0)]).assign(AGC=['YES', 'NO'], DistMWInput=0.0)
     gen = gens([('g1', 1, '1', 'Closed', 'GT', 300.0, 1000.0, 0.0)])
     targets, _ = area.build_targets({'Load': epc, 'Gen': gen}, {'Load': case, 'Gen': gen})
-    moved = balance.prebalance_targets(targets)
+    moved = balance.prebalance_targets(targets, None)
     assert moved is not None and targets['Gen'].loc['g1', 'MWSetPoint_Target'] == 400.0
     assert targets['Load'].loc['ss', 'SMW_Target'] == 150.0 and targets['Load'].loc['l1', 'SMW_Target'] == 200.0
 

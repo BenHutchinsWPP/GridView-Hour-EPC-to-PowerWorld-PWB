@@ -5,7 +5,7 @@ Scripts/GenTerminalVoltageControl.aux, loaded by step 01.) Topology matching is 
 Also turns the seed's loads into constant power, so a scaled hour moves one number per load.
 """
 import pandas as pd
-from . import pw
+from . import case_tables, pw
 from .swing import SWING_ID, slack_buses
 
 # ------------------ Tuning thresholds ------------------
@@ -186,7 +186,7 @@ def constant_power_rows(load: pd.DataFrame) -> pd.DataFrame:
     """
     out = load[load['Status'] == 'Closed'].set_index('ObjectID')[['BusNum', 'ID', 'AreaNumber', 'NetMW', 'NetMvar']]
     out = out.assign(SMW=out['NetMW'], SMvar=out['NetMvar'])
-    out[['IMW', 'IMvar', 'ZMW', 'ZMvar', 'DistMWInput', 'DistMvarInput']] = 0.0
+    out[case_tables.NOT_CONSTANT_POWER] = 0.0
     out['DistStatus'] = 'Open'
     return out.drop(columns=['NetMW', 'NetMvar'])
 
@@ -203,7 +203,7 @@ def _read_loads(SimAuto: pw.SimAutoApi) -> pd.DataFrame:
 def _area_net(load: pd.DataFrame) -> pd.DataFrame:
     closed = load[load['Status'] == 'Closed']
     return pd.DataFrame({'Loads': closed.groupby('AreaNumber').size(),
-                         'Nominal MW': closed.groupby('AreaNumber')[['SMW', 'IMW', 'ZMW']].sum().sum(axis=1),
+                         'Nominal MW': closed.groupby('AreaNumber')[case_tables.LOAD_P].sum().sum(axis=1),
                          'Dist MW': closed.groupby('AreaNumber')['DistMW'].sum(),
                          'Net MW': closed.groupby('AreaNumber')['NetMW'].sum(),
                          'Net Mvar': closed.groupby('AreaNumber')['NetMvar'].sum()})

@@ -19,7 +19,7 @@ def scaling_targets(gen_status):
                      MWSetPoint=[10.0, 10.0], MWSetPoint_Target=[50.0, 20.0])
     load = targets_df(ObjectID=['l1', 'l2'], BusNum=[1, 1], ID=['1', '2'], Status=['Closed', 'Open'], Status_Target='Closed',
                       DistStatus='Open', DistStatus_Target='Open',
-                      **{c: [5.0, 0.0] for c in scale.SCALED['Load']}, **{f'{c}_Target': [10.0, 8.0] for c in scale.SCALED['Load']})
+                      **{c: [5.0, 0.0] for c in case_tables.SCALED['Load']}, **{f'{c}_Target': [10.0, 8.0] for c in case_tables.SCALED['Load']})
     pvqv = pd.DataFrame({'Number': [1, 2], 'Name': 'x', 'NomkV': 230.0, 'SensdVdPself': 0.0, 'SensdVdQself': 0.0})
     return {'Gen': gen, 'Load': load}, pvqv
 
@@ -67,7 +67,7 @@ def test_close_all_related_gen_load_skips_excluded_and_restores_failures():
     gen = targets_df(ObjectID=['g1', 'g2', 'g3'], BusNum=[1, 2, 3], ID='1', Status='Open', Status_Target='Closed', MWSetPoint=[0.0, 0.0, 0.0])
     gen.loc['g3', 'ExclusionReason'] = 'PVQV'
     load = targets_df(ObjectID=['l1'], BusNum=[9], ID=['1'], Status=['Open'], Status_Target=['Closed'], DistStatus=['Closed'], DistStatus_Target=['Closed'],
-                      **{c: [1.0] for c in scale.SCALED['Load']})
+                      **{c: [1.0] for c in case_tables.SCALED['Load']})
     scale.close_all_related_gen_load(sa, {'Gen': gen, 'Load': load})
     assert gen['Status'].tolist() == ['Closed', 'Open', 'Open']
     assert gen['ExclusionReason'].tolist() == ['', 'Diverged closing at 0 MW', 'PVQV']
@@ -222,9 +222,9 @@ def exceptions_run():
     sa = SwingSimAuto(gen, load)
     sa.bad = {'4'}                                              # Any write to g3 diverges: held in main, then excluded.
     targets, _ = area.build_targets({'Load': epc_load, 'Gen': epc_gen}, {'Load': load, 'Gen': gen}, swing_buses=[99])
-    after_step, midruns = balance.midrun_balancer(sa)
+    after_step, midruns = balance.midrun_balancer(sa, None)
     main = scale.Run('main', scale.iterate_to_gen_load_targets(sa, targets, after_step=after_step))
-    return sa, targets, [main, *midruns, *balance.balance_swing(sa, targets)]
+    return sa, targets, [main, *midruns, *balance.balance_swing(sa, None, targets)]
 
 def test_exceptions_and_runs_sheets_have_fixed_columns_and_one_row_per_element_and_run():
     sa, targets, runs = exceptions_run()
@@ -284,7 +284,7 @@ def test_report_gen_load_balance_counts_only_closed_units():
     gen = targets_df(ObjectID=['g1', 'g2'], Status=['Closed', 'Open'], Status_Target=['Open', 'Closed'],
                      MWSetPoint=[100.0, 50.0], MWSetPoint_Target=[100.0, 50.0])
     load = targets_df(ObjectID=['l1', 'l2'], Status=['Closed', 'Open'], Status_Target='Closed', DistStatus='Closed', DistStatus_Target='Open',
-                      **{c: [10.0, 10.0] for c in scale.SCALED['Load']}, **{f'{c}_Target': [10.0, 10.0] for c in scale.SCALED['Load']})
+                      **{c: [10.0, 10.0] for c in case_tables.SCALED['Load']}, **{f'{c}_Target': [10.0, 10.0] for c in case_tables.SCALED['Load']})
     out = scale.report_gen_load_balance({'Gen': gen, 'Load': load})
     assert out['Base Case'].tolist() == [100.0, 10.0, 30.0, 80.0] and out['Target Case'].tolist() == [50.0, 0.0, 60.0, -10.0]
 
@@ -361,7 +361,7 @@ def test_a_unit_at_its_target_is_not_held_for_voltage_and_gets_its_status():
     gen = targets_df(ObjectID=['g1', 'g2'], BusNum=[1, 2], ID='1', Status='Closed', Status_Target=['Closed', 'Open'],
                      MWSetPoint=[10.0, 50.0], MWSetPoint_Target=[20.0, 0.0])
     load = targets_df(ObjectID=['l1'], BusNum=[1], ID='1', Status='Closed', Status_Target='Closed', DistStatus='Open', DistStatus_Target='Open',
-                      **{c: [5.0] for c in scale.SCALED['Load']}, **{f'{c}_Target': [5.0] for c in scale.SCALED['Load']})
+                      **{c: [5.0] for c in case_tables.SCALED['Load']}, **{f'{c}_Target': [5.0] for c in case_tables.SCALED['Load']})
     t = {'Gen': gen, 'Load': load}
     with contextlib.redirect_stdout(io.StringIO()):
         scale.iterate_to_gen_load_targets(LowAtEndSimAuto(), t)
@@ -394,7 +394,7 @@ def test_a_final_balance_out_of_rounds_makes_the_hour_check():
     gen, load = swing_case()
     with saved_settings(), contextlib.redirect_stdout(io.StringIO()):
         balance.BALANCE_MAX_ROUNDS = 1
-        runs = balance.balance_swing(SwingSimAuto(gen, load.assign(SMW=400.0)))
+        runs = balance.balance_swing(SwingSimAuto(gen, load.assign(SMW=400.0)), None)
     assert [(r.name, r.note) for r in runs] == [('balance1', 'stopped at max rounds')]
     assert hour_log.hour_row('h', {'runs': hour_log.runs_sheet([scale.Run('main'), *runs])})['Status'] == 'check'
 

@@ -4,7 +4,7 @@ Electrical islands: which buses are outside the seed's main island, and turning 
 from collections.abc import Collection, Iterable, Sequence
 import numpy as np
 import pandas as pd
-from . import pw, scale
+from . import case_tables, pw, scale
 from .swing import SWING_ID
 
 MAIN_ISLAND = 1     # Bus IslandNumber of the main island. Any other (or blank) is a separate island.
@@ -67,7 +67,7 @@ def mark_cut_off(final: dict[str, pd.DataFrame], targets: dict[str, pd.DataFrame
         df['CutOff'] = island_reason(df, island_by_bus).where(on, '')
         cut = df[df['CutOff'] != '']
         if len(cut):
-            mw = cut['MWSetPoint'] if table == 'Gen' else cut[['SMW', 'IMW', 'ZMW']].sum(axis=1)
+            mw = cut['MWSetPoint'] if table == 'Gen' else cut[case_tables.LOAD_P].sum(axis=1)
             found.append(f'{len(cut)} {table.lower()}s ({mw.sum():,.1f} MW)')
     if found:
         print(f'WARNING: cut off from the main island while scaling, though still Closed: {" and ".join(found)}. '
@@ -90,8 +90,8 @@ def print_islanded(counts: dict[str, int], reasons: Iterable[str]) -> None:
               f'(islands {", ".join(names)}).')
 
 def turn_off_targets(df: pd.DataFrame, table: str, mask: Sequence[bool] | pd.Series | np.ndarray) -> None:
-    """Targets of the rows in mask: every status Open, and the MW/Mvar fields it zeroes at 0 (scale.STATUS)."""
-    for status, zeroed in scale.STATUS[table].items():
+    """Targets of the rows in mask: every status Open, and the MW/Mvar fields it zeroes at 0 (case_tables.STATUS)."""
+    for status, zeroed in case_tables.STATUS[table].items():
         df.loc[mask, f'{status}_Target'] = 'Open'
         df.loc[mask, [f'{c}_Target' for c in zeroed]] = 0.0
 
@@ -124,9 +124,9 @@ def turn_off_islanded(SimAuto: pw.SimAutoApi, targets: dict[str, pd.DataFrame]) 
         if not len(rows):
             continue
         new_df = rows.copy()
-        for c in [*scale.STATUS[table], *scale.SCALED[table]]:
+        for c in [*case_tables.STATUS[table], *case_tables.SCALED[table]]:
             new_df[c] = rows[f'{c}_Target']
-        failed = scale.apply_rows(SimAuto, table, df, new_df[['BusNum', 'ID', *scale.STATUS[table], *scale.SCALED[table]]])
+        failed = scale.apply_rows(SimAuto, table, df, new_df[['BusNum', 'ID', *case_tables.STATUS[table], *case_tables.SCALED[table]]])
         counts[table] = len(rows) - len(failed)
         failed_ids += list(failed)
     if counts:
