@@ -111,7 +111,7 @@ gen_types = ["Solar", "Hydro", "Wind", "Thermal", "Battery Storage", "Unknown"]
 mode = "off"
 file = "Seed/HydroPriority.csv"         # Relative to this folder, or an absolute path.
 unit_target = 0.90                      # Online units run at about this share of their MWMax.
-unit_min = 0.80                         # A group that can't be packed within unit_min..unit_max is flagged in the
+unit_min = 0.80                         # A group whose packing lands outside unit_min..unit_max is flagged in the
 unit_max = 0.95                         # `hydro` sheet. Units are brought on at no lower than unit_min while possible.
 
 [scale]

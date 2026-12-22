@@ -340,7 +340,8 @@ def rescale(df: pd.DataFrame, factor: pd.Series, cols: list[str], cap: pd.Series
     """
     After rows were moved by `factor` (indexed by ObjectID) in the middle of scaling: multiplies their current, start and
     target values of `cols` in df by it, so at_progress() carries on from where they are instead of undoing the move.
-    cap: optional upper limit (e.g. MWMax) for the targets. A target already above it isn't raised.
+    cap: optional upper limit (e.g. MWMax) for the targets. A target already above it isn't raised. Where it holds a
+    target back, the start is set so that the line to that target passes through the current value at the row's Progress.
     """
     f = factor[factor.index.isin(df.index)]
     for c in cols:
@@ -350,7 +351,12 @@ def rescale(df: pd.DataFrame, factor: pd.Series, cols: list[str], cap: pd.Series
             new = df.loc[f.index, name] * f
             if cap is not None and name == f'{c}_Target':
                 old, limit = df.loc[f.index, name], cap.reindex(f.index)
-                new = new.clip(upper=limit.where(limit > old, old))
+                capped = new.clip(upper=limit.where(limit > old, old))
+                if {'Progress', f'{c}_Start'} <= set(df.columns):
+                    done = df.loc[f.index, 'Progress'] / RESOLUTION
+                    fix = f.index[(capped < new) & (done < 1)]
+                    df.loc[fix, f'{c}_Start'] = (df.loc[fix, c] - capped[fix] * done[fix]) / (1 - done[fix])
+                new = capped
             df.loc[f.index, name] = new
 
 # ------------------ Voltage support ------------------

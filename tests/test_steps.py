@@ -534,14 +534,62 @@ def test_step_01_is_redone_when_prepared_pwb_was_made_from_other_settings():
             prep.SHUNT_VLOW = 0.92
             (step.seed_dir / 'seed.pwb').write_text('a new seed')    # ...or the seed changed.
             assert any(c.startswith('seed:') for c in step.prepared_changes())
-            def fails():
-                raise SystemExit('the seed does not solve')
-            step.prepare = fails
+
+def test_step_01_is_redone_when_an_epc_is_replaced_under_the_same_name():
+    with saved_settings(), tempfile.TemporaryDirectory() as d:
+        step = load_step_02(Path(d), 'topology')
+        step.prep_stamp_fp.write_text(json.dumps(step.prep_stamp()))
+        assert step.prepared_changes() == []
+        (step.gv_dir / 'h1.epc').write_text('a new export of the same hour')
+        changes = step.prepared_changes()
+        assert len(changes) == 1 and changes[0].startswith('epcs: 1 ') and 'h1.epc' in changes[0]
+        old = step.prep_stamp()
+        old['epcs'] = ['h1.epc']                            # A record from before sizes and times: redone once.
+        step.prep_stamp_fp.write_text(json.dumps(old))
+        assert len(step.prepared_changes()) == 1
+
+def test_step_01_deletes_the_old_files_only_once_it_can_start():
+    with saved_settings(), tempfile.TemporaryDirectory() as d:
+        step = load_step_02(Path(d), 'area')
+        step.seed_dir.mkdir()
+        old = (step.pw_fp, step.prep_stamp_fp, step.pvqv_fp)
+        for fp in old:
+            fp.write_text('{}')
+        def redo():
             try:
                 step.prepare_if_needed()
-            except SystemExit:
-                pass
-            assert not step.pw_fp.exists() and not step.prep_stamp_fp.exists()     # Nothing stale left behind.
+                assert False
+            except (SystemExit, pw.SimAutoError) as e:
+                return str(e)
+        def no_seat():
+            raise pw.SimAutoError('no free SimAuto seat')
+        def does_not_open(*args):
+            raise SystemExit('the seed does not open')
+        real_connect, real_open = pw.connect, pw.open_case
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                assert 'No PowerWorld PWB' in redo() and all(fp.exists() for fp in old)
+                (step.seed_dir / 'seed.pwb').write_text('seed')
+                pw.connect = no_seat
+                assert 'no free' in redo() and all(fp.exists() for fp in old)
+                pw.connect, pw.open_case = FakeSimAuto, does_not_open
+                assert 'does not open' in redo() and not any(fp.exists() for fp in old)     # Nothing stale left behind.
+        finally:
+            pw.connect, pw.open_case = real_connect, real_open
+
+def test_step_02_refuses_pvqv_left_by_an_older_seed():
+    with saved_settings(), tempfile.TemporaryDirectory() as d:
+        step = load_step_02(Path(d), 'area')
+        step.pvqv_fp.write_text('')
+        step.run.update(use_pvqv=True, compute_pvqv=False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                step.check_inputs()
+                assert False
+            except SystemExit as e:
+                assert 'compute_pvqv = true' in str(e)
+            step.run['compute_pvqv'] = True
+            step.check_inputs()
 
 def test_the_progress_bar_reads_each_hours_stage_from_its_console():
     with saved_settings(), tempfile.TemporaryDirectory() as d:

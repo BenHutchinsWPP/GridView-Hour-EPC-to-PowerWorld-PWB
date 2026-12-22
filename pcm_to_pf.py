@@ -59,11 +59,17 @@ def prep_stamp() -> dict:
     for section in ('prep', 'topology', 'pw'):
         module = settings.MODULES[section]
         stamp[section] = {k: getattr(module, k.upper()) for k in sorted(settings.SETTINGS[section])}
+    file_stamp = lambda fp: [fp.name, fp.stat().st_size, fp.stat().st_mtime_ns]
     seed = sorted(seed_dir.glob('*.pwb'))
-    stamp['seed'] = [seed[0].name, seed[0].stat().st_size, seed[0].stat().st_mtime_ns] if seed else None
+    stamp['seed'] = file_stamp(seed[0]) if seed else None
     if run['mode'] == 'topology':       # The topology and the XN loads come from the EPCs.
-        stamp['epcs'] = [fp.name for fp in sorted(gv_dir.glob('*.epc'))]
+        stamp['epcs'] = [file_stamp(fp) for fp in sorted(gv_dir.glob('*.epc'))]
     return json.loads(json.dumps(stamp, default=sorted))       # Sets as sorted lists, tuples as lists.
+
+def _epc_changes(old: list, new: list) -> str:
+    """The names of the EPCs added, removed or replaced between two stamps (an older stamp holds names only)."""
+    names = sorted({e if isinstance(e, str) else e[0] for e in [*old, *new] if e not in old or e not in new})
+    return f'epcs: {len(names)} added, removed or replaced, or recorded by name only: ' + ', '.join(names[:5]) + (' ...' if len(names) > 5 else '')
 
 def prepared_changes() -> list[str]:
     """Why Prepared.pwb doesn't match settings.toml and its inputs now; [] if it does, or if there is none."""
@@ -76,7 +82,8 @@ def prepared_changes() -> list[str]:
     except ValueError:
         return [f'{prep_stamp_fp.name} is unreadable']
     new = prep_stamp()
-    return [f'{k}: {old.get(k)!r} -> {new.get(k)!r}' for k in sorted(set(old) | set(new)) if old.get(k) != new.get(k)]
+    return [_epc_changes(old.get(k) or [], new.get(k) or []) if k == 'epcs' else f'{k}: {old.get(k)!r} -> {new.get(k)!r}'
+            for k in sorted(set(old) | set(new)) if old.get(k) != new.get(k)]
 
 def prepare_if_needed() -> None:
     """Step 01, unless Prepared.pwb was made from the same settings and inputs."""
@@ -90,9 +97,6 @@ def prepare_if_needed() -> None:
         if done:
             print(f'WARNING: {len(done)} hours in {out_dir} were scaled from the old {pw_fp.name}, and step 02 skips '
                   'them: delete them to rescale.')
-    # Nothing stale is left behind if the preparation fails.
-    pw_fp.unlink(missing_ok=True)
-    prep_stamp_fp.unlink(missing_ok=True)
     prepare()
 
 def prepare() -> None:
@@ -111,6 +115,9 @@ def prepare() -> None:
         print(f'GV Input: {str(gv_fps[0])}')
 
     SimAuto = pw.connect()
+    # Only now that it can start (inputs found, PowerWorld connected): nothing stale is left behind if it fails from here.
+    for old_fp in (pw_fp, prep_stamp_fp, pvqv_fp):
+        old_fp.unlink(missing_ok=True)
     log = {}
     step = iter(range(1, 100))
 
@@ -349,7 +356,7 @@ def check_inputs() -> None:
                          + '. Run step 01 (prepare): it redoes it.')
     if changes:     # Made before the record existed: it may be fine.
         print(f'WARNING: {changes[0]}: if settings.toml or the seed changed since it was made, run step 01 (prepare).')
-    if run['use_pvqv'] and not pvqv_fp.exists():
+    if run['use_pvqv'] and not (run['compute_pvqv'] and pvqv_fp.exists()):     # Without compute_pvqv, a file there is an old seed's.
         raise SystemExit(f'use_pvqv needs {pvqv_fp}: run step 01 with compute_pvqv = true.')
     if run['mode'] == 'topology' and not dummy_bus_fp.exists():
         raise SystemExit(f'Topology mode needs {dummy_bus_fp}: run step 01 in topology mode.')

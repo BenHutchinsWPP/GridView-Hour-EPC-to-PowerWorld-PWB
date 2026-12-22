@@ -35,6 +35,14 @@ def test_hydro_choose_leaves_priority_order_when_it_lands_outside_the_band():
     assert hydro.choose(400.0, [800.0, 600.0, 300.0]) == [1]         # The 600 alone at 67%, not the 800 + 300 at 36%.
     assert hydro.choose(180.0, [100.0, 100.0, 100.0]) == [0, 1]      # In the band: priority order, untouched.
 
+def test_hydro_choose_tries_the_first_unit_alone_too():
+    assert hydro.choose(750.0, [1000.0, 100.0]) == [0]               # The 1000 alone at 75%, not both at 68%.
+    assert hydro.choose(600.0, [800.0, 100.0, 100.0]) == [0]         # The 800 alone at 75%, not all three at 60%.
+
+def test_hydro_choose_drops_units_a_later_big_one_makes_unneeded():
+    assert hydro.choose(772.0, [100.0, 300.0, 600.0]) == [1, 2]      # 86%, not all three at 77%.
+    assert hydro.choose(1445.0, [300.0, 800.0, 800.0]) == [1, 2]     # 90%, not all three at 76%.
+
 def _write(d, text):
     fp = Path(d) / 'p.csv'
     fp.write_text(text)

@@ -143,6 +143,17 @@ def test_rescale_caps_gen_targets_at_mwmax():
     assert df['MWSetPoint_Target'].round(6).tolist() == [110.0, 120.0, 130.0]   # c was already above its MWMax: not raised.
     assert df['MWSetPoint'].round(6).tolist() == [60.0] * 3                     # Current values are not capped.
 
+def test_rescale_carries_on_from_the_current_mw_when_the_target_is_capped():
+    # a: capped at 100. b: not capped. c: already at its target (Progress complete), capped.
+    df = targets_df(ObjectID=['a', 'b', 'c'], MWSetPoint=[75.0, 75.0, 100.0], MWSetPoint_Start=[50.0, 50.0, 50.0],
+                    MWSetPoint_Target=[100.0, 100.0, 100.0], Progress=[scale.RESOLUTION // 2] * 2 + [scale.RESOLUTION])
+    scale.rescale(df, pd.Series({'a': 1.2, 'b': 1.2, 'c': 1.1}), ['MWSetPoint'], cap=pd.Series({'a': 100.0, 'b': 200.0, 'c': 100.0}))
+    now = scale.at_progress('Gen', df.loc[['a', 'b']], scale.RESOLUTION // 2)['MWSetPoint']
+    assert now.round(6).tolist() == [90.0, 90.0]                    # The balance's MW is kept...
+    end = scale.at_progress('Gen', df.loc[['a', 'b']], scale.RESOLUTION)['MWSetPoint']
+    assert end.round(6).tolist() == [100.0, 120.0]                  # ...and a still ends at its MWMax.
+    assert df['MWSetPoint_Start'].notna().all() and df['MWSetPoint_Target'].tolist()[2] == 100.0
+
 def test_iterate_raises_when_the_case_does_not_solve():
     class Diverges(FakeSimAuto):
         def diverged(self):

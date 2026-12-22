@@ -100,23 +100,44 @@ def _walk(target: float, cap: list[float], order: list[int], first: int | None =
         chosen.append(i); total += cap[i]
     return chosen
 
+def _in_band(share: float) -> bool:
+    return UNIT_MIN - 1e-9 <= share <= UNIT_MAX + 1e-9
+
+def _drop_unneeded(target: float, cap: list[float], chosen: list[int]) -> list[int]:
+    """
+    While chosen is outside UNIT_MIN..UNIT_MAX: drops the units it can do without, last in priority order first, where
+    the rest still carry the target and land closer to UNIT_TARGET.
+    """
+    kept, total = sorted(chosen), sum(cap[i] for i in chosen)
+    for i in reversed(kept.copy()):
+        if _in_band(target / total):
+            break
+        rest = total - cap[i]
+        if rest >= target and abs(target / rest - UNIT_TARGET) < abs(target / total - UNIT_TARGET):
+            kept.remove(i); total = rest
+    return kept
+
 def choose(target: float, cap: list[float]) -> list[int]:
     """
     Which units (positions in cap, in priority order) carry target MW (> 0), each at the same share of its cap.
-    Priority order wins while it lands inside UNIT_MIN..UNIT_MAX (_walk()). Outside the band, each unit is tried first in
-    turn (whatever its share; the rest in priority order), and the result closest to UNIT_TARGET is taken: e.g. 100,
-    100, 800 MW units at 700 MW run the 800 alone at 88%, not all three at 70%.
+    Priority order wins while it lands inside UNIT_MIN..UNIT_MAX (_walk()). Outside the band, the units it can do without
+    are dropped (_drop_unneeded()): e.g. 100, 100, 800 MW units at 700 MW run the 800 alone at 88%, not all three at 70%.
+    If that is still outside, each unit is tried first in turn (whatever its share; the rest in priority order, then the
+    same dropping), and the result closest to UNIT_TARGET is taken.
     """
     order = list(range(len(cap)))
     share = lambda picked: target / sum(cap[i] for i in picked)
     best = _walk(target, cap, order)
-    if UNIT_MIN - 1e-9 <= share(best) <= UNIT_MAX + 1e-9:
+    if _in_band(share(best)):
         return sorted(best)
-    for u in order[1:]:
-        other = _walk(target, cap, order, first=u)
+    best = _drop_unneeded(target, cap, best)
+    if _in_band(share(best)):
+        return best
+    for u in order:         # The first unit too: _walk() may have skipped it.
+        other = _drop_unneeded(target, cap, _walk(target, cap, order, first=u))
         if abs(share(other) - UNIT_TARGET) < abs(share(best) - UNIT_TARGET) - 1e-9:
             best = other
-    return sorted(best)
+    return best
 
 def _names(df: pd.DataFrame, n: int = 5) -> str:
     return ', '.join(f'bus {b} ID {i}' for b, i in df[['BusNum', 'ID']].head(n).itertuples(index=False)) + (' ...' if len(df) > n else '')
@@ -179,7 +200,7 @@ def pack(df: pd.DataFrame, priority: pd.DataFrame | None) -> pd.DataFrame:
             share = target / cap[pick].sum()
             status = pd.Series('Open', index=g.index).mask(g.index.isin(pick), 'Closed')
             new = (cap * share).where(g.index.isin(pick), 0.0)
-            flag = '' if UNIT_MIN - 1e-9 <= share <= UNIT_MAX + 1e-9 else 'outside band'
+            flag = '' if _in_band(share) else 'outside band'
         df.loc[g.index, 'Status_Target'] = status
         df.loc[g.index, 'MWSetPoint_Target'] = new
         after = status == 'Closed'
