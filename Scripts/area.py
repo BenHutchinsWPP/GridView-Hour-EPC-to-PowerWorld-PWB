@@ -743,6 +743,7 @@ def build_targets(epc: dict[str, pd.DataFrame], case: dict[str, pd.DataFrame], s
         ol = ol[conforming(ol)]
     islanded_epc = pd.concat([_by_group(og, og['MWSetPoint'].fillna(0.0), classify_gen_type(og)),
                               _by_group(ol, ol['SMW'].fillna(0.0)), _by_group(lu, -lu['MWSetPoint'].fillna(0.0))])
+    islanded_epc = islanded_epc.groupby(level=['AreaNumber', 'Group']).sum()    # Load units and loads share an area's Load row.
     if off['Gen'].any() or off['Load'].any():
         print(f"EPC: {off['Gen'].sum()} gens ({og['MWSetPoint'].sum():.1f} MW) and {off['Load'].sum()} loads ({ol['SMW'].sum():.1f} MW) "
               f"on buses outside the seed's main island left out of the targets.")
@@ -863,6 +864,7 @@ def _add_islanded(gen: pd.DataFrame, load: pd.DataFrame, i_gen: pd.DataFrame, i_
     i_gen['Planned MW'], i_load['Planned MW'] = 0.0, 0.0
     i_load['Nonconforming'] = False
     mw = pd.concat([_by_gen(i_gen, i_gen['MWSetPoint']), _by_group(i_load, i_load[LOAD_P].sum(axis=1))])
+    mw = mw.groupby(level=['AreaNumber', 'Group']).sum()        # Load units and loads share an area's Load row.
     scale.print_islanded({'Gen': len(i_gen), 'Load': len(i_load)}, set(i_gen['ExclusionReason']) | set(i_load['ExclusionReason']))
     join = lambda a, b: pd.concat([a, b.set_index('ObjectID')]) if len(b) else a
     return join(gen, i_gen), join(load, i_load), mw

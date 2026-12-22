@@ -503,6 +503,18 @@ def test_areas_ledger_holds_when_an_island_unit_stays_on():
     assert (row['Not Reached MW'], row['Final MW'], row['Error MW']) == (0.0, 150.0, 0.0)
     assert 'unexplained' not in row['Note'] and 'of which 100.0 MW stayed on' in row['Note']
 
+def test_areas_adds_up_an_islanded_load_unit_and_an_islanded_load_of_one_area():
+    # A motor (30 MW of load) and a 10 MW load on island 2, in the PWB and in the EPC: both are the area's Load row, once.
+    gen = gens([('g1', 1, '1', 'Closed', 'GT', 100.0, 200.0, 0.0), ('m', 1, '2', 'Closed', 'MP', -30.0, 0.0, -50.0)]).assign(BusNum=[1, 2])
+    load = loads([('l1', 1, 'Closed', 100.0, 0.0, 0.0, 0.0), ('li', 1, 'Closed', 10.0, 0.0, 0.0, 0.0)]).assign(BusNum=[1, 2])
+    with contextlib.redirect_stdout(io.StringIO()):
+        _, reports = area.build_targets({'Gen': gen, 'Load': load}, {'Gen': gen, 'Load': load}, island_by_bus=pd.Series([1.0, 2.0], index=[1, 2]))
+        out = area.areas(None, reports)
+    for side in ('islanded', 'islanded_epc'):
+        assert reports[side].to_dict() == {(1, 'Load'): 40.0}, reports[side]
+    note = cell(out.set_index('Group'), 'Load', 'Note')
+    assert 'turned off: 40.0 MW' in note and 'EPC outside main island, left out: 40.0 MW' in note, note
+
 def test_areas_ledger_holds_with_a_makeup_and_the_held_gens_shortfall_lands_on_its_group():
     out, _ = ledger_run(makeup=True)
     ledger = out['Target MW'] - out['Unmet MW'] - out['Not Reached MW'] + out['Make-up MW'] + out['Balance MW']
