@@ -29,6 +29,8 @@ def areas(final: dict[str, pd.DataFrame] | None, reports: dict[str, pd.DataFrame
     runs with a `ledger` (the final balance rounds and the make-up) are read from them (midrun and prebalance runs have
     none: they reach Balance through _Target - Planned MW). Gens on swing_buses are left out, as in build_targets(). The
     non-conforming loads (reports['nonconforming']) are left out of every column but the Load row's Note.
+    Units cut off from the main island while scaling (final's CutOff column, islands.mark_cut_off()) are not in Final MW:
+    their MW is in the Note, not 'unexplained'.
     Losses go on each area's Load row: Seed and Est. from reports['area_loss'] (loss_estimate()), Final from final_loss
     (area_losses() of the scaled case). An area with losses but no load gets a Load row for them.
     """
@@ -57,6 +59,7 @@ def areas(final: dict[str, pd.DataFrame] | None, reports: dict[str, pd.DataFrame
             parts[col] = (start.add(case_tables.by_gen(g, g['MWSetPoint'] - g['MWSetPoint_Seed']), fill_value=0.0)
                           .add(case_tables.by_group(l, p_of(l, case_tables.LOAD_P) - l['P_Seed']), fill_value=0.0))
     out_ids: set = set()
+    cut_mw = pd.Series(dtype=float)     # Per (AreaNumber, Group): Closed in the scaled case, but cut off.
     if final is not None:
         # Islanded units (excluded rows of the targets) are left out of Final MW, as they are out of Seed and Target.
         out_ids = set().union(*[df.index[df['Islanded']] for df in (targets or {}).values()])
@@ -69,6 +72,10 @@ def areas(final: dict[str, pd.DataFrame] | None, reports: dict[str, pd.DataFrame
         # STATCOMs the scaling added (ID 'SC', not in the targets) are not generation; a seed gen with that ID is.
         added = (gen['ID'] == scale.STATCOM_ID) & ~gen['ObjectID'].isin(targets['Gen'].index if targets is not None else [])
         gen = gen[case_tables.closed(gen) & ~gen['BusNum'].isin(swing_buses) & ~gen['ObjectID'].isin(out_ids) & ~added]
+        cut_gen, cut_load = _cut_off(gen), _cut_off(load)
+        cut_mw = (case_tables.by_gen(gen[cut_gen], gen.loc[cut_gen, 'MWSetPoint'])
+                  .add(case_tables.by_group(load[cut_load], p_of(load[cut_load], case_tables.LOAD_P)), fill_value=0.0))
+        gen, load = gen[~cut_gen], load[~cut_load]
         parts['Final MW'] = case_tables.by_gen(gen, gen['MWSetPoint']).add(case_tables.by_group(load, p_of(load, case_tables.LOAD_P)), fill_value=0.0)
         parts['Final Mvar'] = case_tables.by_group(load, p_of(load, case_tables.LOAD_Q))
         parts['Online Final'] = case_tables.by_group(gen, 1.0, case_tables.gen_group(gen)).add(case_tables.by_group(load, 1.0), fill_value=0.0)
@@ -104,7 +111,8 @@ def areas(final: dict[str, pd.DataFrame] | None, reports: dict[str, pd.DataFrame
         col = loss[c] if c in loss else pd.Series(dtype=float)
         out[c] = np.where(is_load, col.reindex(areas_of).to_numpy() if c in loss else np.nan, np.nan)
     ledger = out['Target MW'] - out['Unmet MW'] - out['Not Reached MW'] + out['Make-up MW'] + out['Balance MW']
-    out['Note'] = _area_notes(out, plan.reindex(index), ledger)
+    cut_mw = cut_mw.reindex(index).fillna(0.0)
+    out['Note'] = _area_notes(out, plan.reindex(index), ledger - cut_mw)
     islanded = reports.get('islanded', pd.Series(dtype=float)).reindex(index).fillna(0.0)
     still_on = pd.Series(0.0, index=index)
     if final is not None and targets is not None:     # Island units whose turn-off diverged: still Closed at the end.
@@ -116,8 +124,13 @@ def areas(final: dict[str, pd.DataFrame] | None, reports: dict[str, pd.DataFrame
                       if mw else '' for mw, on in zip(islanded.to_numpy(), still_on.to_numpy())], index=index)
     epc_off = reports.get('islanded_epc', pd.Series(dtype=float)).reindex(index).fillna(0.0)
     epc_note = ['EPC outside main island, left out: ' + f'{mw:.1f} MW' if mw else '' for mw in epc_off]
-    out['Note'] = ['; '.join(filter(None, [n, i, e])) for n, i, e in zip(out['Note'], note, epc_note)]
+    cut_note = [f'cut off from the main island while scaling: {mw:.1f} MW' if mw else '' for mw in cut_mw]
+    out['Note'] = ['; '.join(filter(None, n)) for n in zip(out['Note'], note, epc_note, cut_note)]
     return out.reset_index()[AREAS_COLUMNS]
+
+def _cut_off(df: pd.DataFrame) -> pd.Series:
+    """Rows of a scaled case's table which islands.mark_cut_off() marked (none without its column)."""
+    return df['CutOff'] != '' if 'CutOff' in df else pd.Series(False, index=df.index)
 
 def _area_notes(out: pd.DataFrame, plan: pd.DataFrame, ledger: pd.Series) -> list[str]:
     notes = []
@@ -132,6 +145,9 @@ def _area_notes(out: pd.DataFrame, plan: pd.DataFrame, ledger: pd.Series) -> lis
                 n.append(f"non-conforming set to EPC: {p['Set To EPC MW']:.1f} MW ({int(n_set)} load{'s' if n_set != 1 else ''})")
             if pd.notna(left) and left != 0:
                 n.append(f'non-conforming left as is: {left:.1f} MW')
+            n_only = p.get('EPC-only Nonconforming Loads', 0)
+            if pd.notna(n_only) and n_only:
+                n.append(f"non-conforming only in the EPC, not served: {p['EPC-only Nonconforming MW']:.1f} MW ({int(n_only)} load{'s' if n_only != 1 else ''})")
             label = f"load units ({'/'.join(sorted(case_tables.LOAD_UNIT_TYPES))})"
             for what, mw, count in (('set to EPC', 'LU Set To EPC MW', 'LU Set To EPC Loads'), ('scaled with load', 'LU Scaled MW', 'LU Scaled Loads')):
                 if p.get(count, 0) and pd.notna(p.get(count)):
@@ -193,6 +209,7 @@ def exceptions(runs: list[scale.Run], targets: dict[str, pd.DataFrame] | None = 
     The `exceptions` sheet (EXCEPTION_COLUMNS): a row per gen, load, STATCOM or opened branch not left on plan.
     Reason: '<run>: <reason>' for each run which excluded it or changed the network, joined by '; ' in run order.
     Gens/loads whose final status differs from their target (main `targets`) with no other reason get 'not on target status'.
+    Those cut off from the main island while scaling (final's CutOff column) get that reason, and Final MW 0.
     The swing ('Swing Unit') is left out. targets: the main scaling's tables (Seed, Target; None: blank). final: read_case()
     tables of the scaled case, with ObjectID, Status and MW (None: Final columns blank).
     """
@@ -219,10 +236,15 @@ def exceptions(runs: list[scale.Run], targets: dict[str, pd.DataFrame] | None = 
                 network[('Branch', oid)] = {'Final Status': 'Open'}
 
     finals = {t: _by_id(df) for t, df in (final or {}).items()}
+    for table, f in finals.items():
+        for oid in f.index[_cut_off(f)]:
+            reasons.setdefault((table, oid), []).append(f"cut off from the main island ({f.at[oid, 'CutOff']})")
     info: dict[str, dict] = {}
     for table in ('Gen', 'Load'):
         sources = [] if targets is None or table not in targets else [targets[table]]
         sources += [r.log[table.lower()] for r in runs if table.lower() in r.log]
+        if table in finals:         # Those in no targets (e.g. non-conforming loads left as is).
+            sources.append(finals[table][_cut_off(finals[table])])
         info[table] = {}
         for df in sources:
             for oid, v in _element_info(table, df).items():
@@ -242,6 +264,8 @@ def exceptions(runs: list[scale.Run], targets: dict[str, pd.DataFrame] | None = 
         if table in finals and oid in finals[table].index:
             f = finals[table].loc[[oid]]
             row['Final MW'], row['Final Status'] = float(_mw(table, f).iloc[0]), f['Status'].iloc[0]
+            if _cut_off(f).any():
+                row['Final MW'] = 0.0       # Closed, but not served.
         row['Reason'] = '; '.join(dict.fromkeys(reasons[key]))
         rows.append(row)
     out = pd.DataFrame(rows, columns=EXCEPTION_COLUMNS)

@@ -85,18 +85,25 @@ def nonconforming_targets(epc_load: pd.DataFrame, case_load: pd.DataFrame) -> pd
     return df.set_index('ObjectID')
 
 def _nonconforming_report(load_report: pd.DataFrame, case_nonc: pd.DataFrame, keyed: pd.Series,
-                          nonc_rows: pd.DataFrame) -> pd.DataFrame:
+                          nonc_rows: pd.DataFrame, epc_only: pd.DataFrame) -> pd.DataFrame:
     """
     load_report with the non-conforming columns (MW, per area): 'Left As Is MW' (seed MW of those which are not target
     rows), 'Set To EPC MW' and 'Set To EPC Loads' (their 1:1 target rows). An area with only non-conforming loads gets a row too.
+    epc_only: the EPC's Closed non-conforming loads whose key the PWB lacks. Nothing can take their MW 1:1. They
+    are out of the totals like the rest, so only 'EPC-only Nonconforming MW / Loads' (the areas Note) and a warning say so.
     """
     mw = lambda df: df[case_tables.closed(df)].assign(P=lambda d: d[case_tables.LOAD_P].sum(axis=1)).groupby('AreaNumber')['P'].sum()
     cols = pd.DataFrame({'Left As Is MW': mw(case_nonc[~keyed]),
                          'Set To EPC MW': nonc_rows.groupby('AreaNumber')['SMW_Target'].sum(),
-                         'Set To EPC Loads': nonc_rows.groupby('AreaNumber').size()})
+                         'Set To EPC Loads': nonc_rows.groupby('AreaNumber').size(),
+                         'EPC-only Nonconforming MW': epc_only.groupby('AreaNumber')['SMW'].sum(),
+                         'EPC-only Nonconforming Loads': epc_only.groupby('AreaNumber').size()})
     report = load_report.set_index('AreaNumber')
-    index = report.index.union(pd.Index(case_nonc['AreaNumber'].unique(), name='AreaNumber'))
+    index = report.index.union(pd.Index(case_nonc['AreaNumber'].unique(), name='AreaNumber')).union(cols.index)
     report = report.reindex(index).fillna(0.0).join(cols.reindex(index)).fillna(0.0)
+    if len(epc_only):
+        print(f'WARNING: {len(epc_only)} non-conforming EPC loads ({epc_only["SMW"].sum():,.1f} MW) are not in the PWB, so not '
+              f'served (nor in the Target MW), in area(s) {", ".join(map(str, sorted(epc_only["AreaNumber"].unique())))}.')
     return report.reset_index()
 
 LOAD_FACTOR_WARNING = 5.0       # Warn where an area's loads of one sign are scaled up by more than this (and by over 10 MW).
@@ -339,4 +346,6 @@ def plan_loads(epc_load: pd.DataFrame, case_load: pd.DataFrame, units: LoadUnits
     epc_status = case_nonc['ObjectID'].map(epc_load.set_index('ObjectID')['Status'])
     keyed = epc_status.notna() & ~((epc_status == 'Open') & (case_nonc['Status'] == 'Open'))
     nonc_rows = nonconforming_targets(epc_load, case_nonc[keyed])
-    return pd.concat([load, nonc_rows]), [units.keyed_rows, scaled], _nonconforming_report(report, case_nonc, keyed, nonc_rows), nonc_ids
+    epc_only = epc_load[epc_nonc & case_tables.closed(epc_load) & ~epc_load['ObjectID'].isin(case_load['ObjectID'])]
+    epc_only = epc_only[(epc_only[['SMW', 'SMvar']].fillna(0.0) != 0).any(axis=1)]      # Not those carrying nothing.
+    return pd.concat([load, nonc_rows]), [units.keyed_rows, scaled], _nonconforming_report(report, case_nonc, keyed, nonc_rows, epc_only), nonc_ids

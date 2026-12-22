@@ -13,6 +13,7 @@ Filter (ObjectType,Name,Logic,LogicNumTrue,FilterPre,Enabled,DataMaintainerAssig
     "Gen" "Gen_VoltSet_gt_1.1" "OR" 0 "NO " "YES" ""
     "Gen" "Gen_VoltSet_lt_0.9" "OR" 0 "NO " "YES" ""
     "Gen" "Gen_Remote_Reg" "OR" 0 "NO " "YES" ""
+    "Gen" "Gen_Line_Drop" "OR" 0 "NO " "YES" ""
 }
 
 Condition (ObjectType,Filter,CondNum,ObjectField,ConditionType,Value,OtherValue,Absolute)
@@ -20,14 +21,17 @@ Condition (ObjectType,Filter,CondNum,ObjectField,ConditionType,Value,OtherValue,
     "Gen" "Gen_VoltSet_gt_1.1" 1 "VoltSet" ">" "1.1" "" "NO "
     "Gen" "Gen_VoltSet_lt_0.9" 1 "VoltSet" "<" "0.9" "" "NO "
     "Gen" "Gen_Remote_Reg" 1 "RegBusNum" "<>" "<Field>BusNum" "" "NO "
+    "Gen" "Gen_Line_Drop" 1 "UseLineDrop" "=" "YES" "" "NO "
 }
 
 Script
 {
     // Store current control mode and setpoint in case you want to restore it later. 
-    SetData(Gen,[CustomInteger:0, CustomFloat:0],[@RegBusNum, @VoltSet],ALL);
+    SetData(Gen,[CustomInteger:0, CustomFloat:0, CustomString:0],[@RegBusNum, @VoltSet, @UseLineDrop],ALL);
     // Regulate terminal bus. 
     SetData(Gen,[RegBusNum, VoltSet],[@BusNum, @Vpu],"Gen_Remote_Reg");
+    // No line-drop (R & X) compensation. PostCTG (used in contingencies only) is left as is.
+    SetData(Gen,[VoltSet, UseLineDrop],[@Vpu, NO],"Gen_Line_Drop");
     // If outside +/- 10%, regulate to at least within that band. 
     SetData(Gen,[VoltSet],[1.1],"Gen_VoltSet_gt_1.1");
     SetData(Gen,[VoltSet],[0.9],"Gen_VoltSet_lt_0.9");

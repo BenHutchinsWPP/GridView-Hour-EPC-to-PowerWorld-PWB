@@ -13,15 +13,27 @@ def bus_islands(SimAuto: pw.SimAutoApi) -> pd.Series:
     """IslandNumber of each bus (NaN where blank), by bus number."""
     return pw.get_df(SimAuto, 'Bus', ['Number', 'IslandNumber']).set_index('Number')['IslandNumber']
 
+def main_island_buses(SimAuto: pw.SimAutoApi) -> set[int]:
+    """The buses of the open, solved case's main island."""
+    by_bus = bus_islands(SimAuto)
+    return set(by_bus.index[(by_bus == MAIN_ISLAND).fillna(False)])
+
 def seed_islands(SimAuto: pw.SimAutoApi, swing_buses: Collection[int]) -> pd.Series | None:
     """
-    With the seed PWB open: solves it, and returns bus_islands(), or None (islands not checked, with a warning) if the
-    case doesn't solve or no swing bus is in island MAIN_ISLAND (the numbering isn't what this code expects). A live
-    second island has a slack bus of its own: one swing bus in the main island is enough.
+    With the seed PWB open: solves it, and returns checked_islands(), or None (islands not checked, with a warning) if
+    the case doesn't solve.
     """
     if not pw.solve(SimAuto):
         print('WARNING: the seed does not solve; islands are not checked.')
         return None
+    return checked_islands(SimAuto, swing_buses)
+
+def checked_islands(SimAuto: pw.SimAutoApi, swing_buses: Collection[int]) -> pd.Series | None:
+    """
+    bus_islands() of the open, solved case, or None (with a warning) if no swing bus is in island MAIN_ISLAND (the
+    numbering isn't what this code expects). A live second island has a slack bus of its own: one swing bus in the
+    main island is enough.
+    """
     islands = bus_islands(SimAuto)
     on_swing = islands.reindex(list(swing_buses))
     if len(on_swing) and not (on_swing == MAIN_ISLAND).any():
@@ -39,6 +51,27 @@ def island_reason(df: pd.DataFrame, island_by_bus: pd.Series | None) -> pd.Serie
     island = df['BusNum'].map(island_by_bus)
     reason = island.map(lambda i: 'No island' if pd.isna(i) else f'Island {int(i)}, not the main island')
     return reason.where((island != MAIN_ISLAND).fillna(True), '').astype(object)
+
+def mark_cut_off(final: dict[str, pd.DataFrame], targets: dict[str, pd.DataFrame], island_by_bus: pd.Series | None) -> None:
+    """
+    Adds a CutOff column to the scaled case's tables: island_reason() of each gen/load which is Closed there but on a bus
+    outside the main island, else ''. Those are on a section which lost its connection while scaling (e.g.
+    scale.drop_collapsed_sections()): PowerWorld may leave their Status Closed, but they aren't served. Units already
+    Islanded in the targets are not marked (the log accounts for them), nor STATCOMs the scaling added. One warning if any.
+    """
+    found = []
+    for table, df in final.items():
+        known = targets[table].index[targets[table]['Islanded']]
+        added = (df['ID'] == scale.STATCOM_ID) & ~df['ObjectID'].isin(targets[table].index)
+        on = (df['Status'] == 'Closed') & (df['ID'] != SWING_ID) & ~df['ObjectID'].isin(known) & ~added
+        df['CutOff'] = island_reason(df, island_by_bus).where(on, '')
+        cut = df[df['CutOff'] != '']
+        if len(cut):
+            mw = cut['MWSetPoint'] if table == 'Gen' else cut[['SMW', 'IMW', 'ZMW']].sum(axis=1)
+            found.append(f'{len(cut)} {table.lower()}s ({mw.sum():,.1f} MW)')
+    if found:
+        print(f'WARNING: cut off from the main island while scaling, though still Closed: {" and ".join(found)}. '
+              'Left out of Final MW; the exceptions sheet lists them.')
 
 def epc_off_island(df: pd.DataFrame, island_by_bus: pd.Series | None) -> pd.Series:
     """

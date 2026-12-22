@@ -6,9 +6,11 @@ import contextlib
 import importlib.util
 import io
 import json
+import multiprocessing
 import shutil
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 import numpy as np
@@ -802,6 +804,165 @@ def test_the_progress_bar_follows_a_real_console():
     stages = {stage for _, stage in seen}
     assert {'Main scaling', 'Balance 1', 'Make-up', 'Final balance 1'} <= stages, stages
     assert seen[-1] == (parallel.MAIN_SHARE, 'Final balance 1'), seen[-1]
+
+def big_error_worker(gv_fp, out_fp, console_fp, s, workers, conn):
+    """parallel._worker() for an hour which fails with an error text larger than a pipe's buffer (h1), or dies unheard (others)."""
+    if gv_fp.stem == 'h1':
+        conn.send((None, 'x' * 5_000_000))
+        conn.close()
+    else:
+        raise SystemExit(3)
+
+def test_parallel_hours_read_a_long_error_and_notice_a_dead_process():
+    with tempfile.TemporaryDirectory() as d:
+        s, gv_fp, out_fp = hour_files(Path(d))
+        real, parallel._worker = parallel._worker, big_error_worker
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+                t = threading.Thread(target=parallel.scale_hours, args=([(gv_fp, out_fp), (gv_fp.with_name('h2.epc'), out_fp)], 2, s, out_fp.parent), daemon=True)
+                t.start()
+                t.join(60)
+        finally:
+            parallel._worker = real
+        for p in multiprocessing.active_children():
+            p.kill()
+        assert not t.is_alive(), 'hung on the long error text'
+    text = out.getvalue()
+    assert text.count('FAILED: ') == 2 and 'h1.epc: xxx' in text and 'h2.epc: its process died (exit code 3)' in text, text[:300]
+
+def test_scale_hours_starts_a_new_powerworld_after_a_failed_hour():
+    with saved_settings(), tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        step = load_step_02(Path(d), 'area')
+        for h in ('h2', 'h3', 'h4'):
+            (step.gv_dir / f'{h}.epc').write_text('')
+        connected, ran = [], []
+        step.RECONNECT_WAITS = (0, 0)
+        def connect():
+            connected.append(1)
+            if len(connected) in (2, 3, 4, 6):
+                raise pw.SimAutoError('no free SimAuto seat')       # Every try for h2, which costs that hour only.
+            return len(connected)
+        def scale_hour(sa, gv_fp, out_fp, s):
+            ran.append((gv_fp.stem, sa))
+            if gv_fp.stem == 'h1':
+                raise RuntimeError('RPC server unavailable')
+        real, pw.connect, hour.scale_hour = (pw.connect, hour.scale_hour), connect, scale_hour
+        try:
+            step.scale_hours(1)
+        finally:
+            pw.connect, hour.scale_hour = real
+    assert ran == [('h1', 1), ('h3', 5), ('h4', 5)], ran
+
+def test_merge_carries_on_past_a_damaged_log():
+    with saved_settings(), tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out:
+        step = load_step_02(Path(d), 'area')
+        runs = pd.DataFrame({'Run': ['main'], 'Swing MW After': [1.0]}).reindex(columns=hour_log.RUN_COLUMNS)
+        for h in ('h1', 'h2'):
+            pw.write_excel(step.out_dir / f'{h}_Log.xlsx', {'runs': runs})
+        pw.write_excel(step.out_dir / 'h3_Log.xlsx', {'runs': runs, 'exceptions': pd.DataFrame({'Odd': [1]})})     # Opens, but isn't a log.
+        fp = step.out_dir / 'h2_Log.xlsx'
+        fp.write_bytes(fp.read_bytes()[:fp.stat().st_size // 2])
+        hours = pd.read_excel(step.merge(step.out_dir), sheet_name='hours')
+    assert hours['Hour'].tolist() == ['h1', 'h2', 'h3'] and hours['Status'].tolist() == ['ok', 'unreadable log', 'unreadable log'], hours
+    assert 'could not read h2_Log.xlsx' in out.getvalue()
+
+def test_write_excel_leaves_the_old_workbook_when_it_fails():
+    with tempfile.TemporaryDirectory() as d:
+        fp = Path(d) / 'h1_Log.xlsx'
+        pw.write_excel(fp, {'a': pd.DataFrame({'x': [1]})})
+        bad: Any = {'a': pd.DataFrame({'x': [2]}), 'b': None}
+        try:
+            pw.write_excel(fp, bad)
+            assert False
+        except AttributeError:
+            pass
+        assert [f.name for f in Path(d).iterdir()] == ['h1_Log.xlsx'] and pd.read_excel(fp)['x'].tolist() == [1]
+
+@contextlib.contextmanager
+def step_01(mode='area', slack=(99,), **changes):
+    """(step, sa, printed) ready for step.prepare() on two_cases()' seed, without the steps the fakes don't support."""
+    with saved_settings(), tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out:
+        step = load_step_02(Path(d), mode)
+        step.run.update(compute_pvqv=False, adjust_seed_shunts=False, gen_terminal_voltage_control=False, **changes)
+        step.prepared_dir = Path(d) / 'Prepared'
+        step.prepared_dir.mkdir()
+        for name in ('fault_fp', 'prep_log_fp', 'created_elements_fp'):
+            setattr(step, name, step.prepared_dir / getattr(step, name).name)
+        step.seed_dir.mkdir()
+        (step.seed_dir / 'seed.pwb').write_text('')
+        gen, load = two_cases()
+        sa = CaseSimAuto({'seed.pwb': (gen.assign(ID='1'), load)}, slack=slack)
+        real, pw.connect = pw.connect, lambda: sa
+        try:
+            yield step, sa, out
+        finally:
+            pw.connect = real
+
+def test_giant_swing_goes_on_a_main_island_bus():
+    for swing_bus, slack, want in (('slack', (1, 99), 99), (99, (1, 99), 99), ('max_fault_duty', (1, 99), 99),
+                                   ('slack', (1,), None), ('max_fault_duty', (98,), None), (1, (1, 99), None), (12345, (1, 99), None)):
+        with step_01(slack=slack, create_giant_swing=True, swing_bus=swing_bus) as (step, sa, _):
+            sa.islands = {1: '2'}                       # A live second island, its slack bus listed first.
+            if slack == (98,):
+                sa.islands = {1: '2', 3: '2', 99: '2'}      # No bus in the main island.
+            used = []
+            class Done(Exception):
+                pass
+            def create(SimAuto, bus):
+                used.append(bus)
+                raise Done
+            real = prep.create_giant_swing, prep.get_fault_duty
+            prep.create_giant_swing = create
+            prep.get_fault_duty = lambda SimAuto: pd.DataFrame({'BusNumber': [1, 99, 3], 'MVA': [900.0, 500.0, 100.0]})
+            try:
+                step.prepare()
+                assert False
+            except Done:
+                assert used == [want], (swing_bus, used)
+            except SystemExit as e:
+                assert want is None and 'main island' in str(e), (swing_bus, e)
+            finally:
+                prep.create_giant_swing, prep.get_fault_duty = real
+
+def test_step_01_topology_mode_stops_at_an_unsolved_seed_and_or_one_unsolved_by_the_new_elements():
+    calls = []
+    class Reached(Exception):
+        pass
+    def create(SimAuto, gv, case):
+        pw.set_df(SimAuto, 'Branch', pd.DataFrame({'ObjectID': ['t1']}), ['ObjectID'])
+        return {'LineShunt': 'created'}
+    def shunts(SimAuto, created):
+        calls.append(created)
+        raise Reached
+    fakes = {'create_dummy_bus_aux': lambda *a: calls.append('aux'), 'open_gv_case': lambda *a: None, 'get_case_data': lambda *a: {},
+             'create_missing_elements': create, 'fix_transformer_taps': lambda *a: pd.DataFrame(), 'set_created_line_shunts': shunts}
+    real = {name: getattr(topology, name) for name in fakes}
+    try:
+        for name, f in fakes.items():
+            setattr(topology, name, f)
+        with step_01("topology") as (step, sa, _):
+            sa.diverged = lambda: True
+            try:
+                step.prepare()
+                assert False
+            except SystemExit as e:
+                assert 'The seed case does not solve' in str(e) and calls == []
+        for bad, want in (({'t1'}, ['aux']), ((), ['aux', 'created'])):
+            calls.clear()
+            with step_01("topology") as (step, sa, _):
+                step.write_prep_excel = lambda *a: None
+                sa.bad = set(bad)
+                try:
+                    step.prepare()
+                    assert False
+                except SystemExit as e:
+                    assert bad and 'missing elements' in str(e), e
+                except Reached:
+                    assert not bad
+                assert calls == want, calls
+    finally:
+        for name, f in real.items():
+            setattr(topology, name, f)
 
 if __name__ == '__main__':
     tests = [f for name, f in dict(globals()).items() if name.startswith('test_')]

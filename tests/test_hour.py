@@ -12,7 +12,7 @@ from pathlib import Path
 import pandas as pd
 from helpers import gens, hour_files, loads, saved_settings
 from test_steps import CaseSimAuto, area_hour_case
-from Scripts import hour, pw, scale, settings, balance
+from Scripts import hour, hour_log, islands, pw, scale, settings, balance
 
 SHIPPED = '''
 [run]
@@ -200,6 +200,56 @@ def test_step_02_excludes_gens_that_fail_their_pretest():
     _, sheets, _ = run_hour(patch=[(scale, 'test_gen_targets_parallel', fake)], pretest_gens=True)
     ex = sheets['exceptions']
     assert (ex[ex['ObjectID'] == 'g1']['Reason'] == 'main: Individual Gen Test Diverged').any(), ex
+
+def test_step_02_keeps_the_result_log_when_a_balance_starts_on_an_unsolved_case():
+    real = scale.iterate_to_gen_load_targets
+    def fails(SimAuto, targets, *args, **kwargs):
+        if kwargs.get('label', '').startswith('Final balance'):
+            raise pw.SimAutoError('Could not solve the original input case.')      # Before its first step: no log with it.
+        return real(SimAuto, targets, *args, **kwargs)
+    _, sheets, printed = run_hour(patch=[(scale, 'iterate_to_gen_load_targets', fails), (balance, 'prebalance_targets', lambda *a, **k: None),
+                                         (balance, 'midrun_balancer', lambda *a, **k: (None, []))], prepare=lambda s: None)
+    assert 'could not write' not in printed, printed
+    assert 'stopped: Could not solve' in sheets['runs']['Note'].fillna('').str.cat(), sheets['runs']
+    assert hour_log.hour_row('h1', sheets)['Status'] == 'check'
+
+def test_step_02_keeps_the_hour_when_the_cut_off_check_raises():
+    def boom(*args):
+        raise ValueError('no islands')
+    sa, sheets, printed = run_hour(patch=[(islands, 'mark_cut_off', boom)])
+    assert 'h1.pwb' in sa.saved and 'main' in sheets['runs']['Run'].tolist() and 'could not check for gens and loads cut off' in printed, printed
+
+def test_a_cut_off_statcom_is_not_marked_but_a_load_in_no_targets_is_listed_in_full():
+    final = {'Gen': gens([('5 SC', 1, 'SC', 'Closed', '', 0.0, 0.0, 0.0)]).assign(BusNum=5),
+             'Load': loads([('n1', 3, 'Closed', 60.0, 0.0, 0.0, 0.0)]).assign(BusNum=6)}
+    targets = {t: pd.DataFrame({'Islanded': pd.Series(dtype=bool)}) for t in final}
+    with contextlib.redirect_stdout(io.StringIO()):
+        islands.mark_cut_off(final, targets, pd.Series({5: 2, 6: 2}))
+    ex: Any = hour_log.exceptions([], None, final)
+    assert ex['ObjectID'].tolist() == ['n1'] and ex.loc[0, ['AreaNumber', 'Group', 'BusNum']].tolist() == [3, 'Load', 6], ex
+
+def test_load_and_gen_cut_off_while_scaling_are_not_final_mw():
+    # Buses 2 (h1) and 11 (n1, non-conforming) and 12 (l2) lose their island once scaling is done; their Status stays Closed.
+    real = scale.iterate_to_gen_load_targets
+    def cuts(SimAuto, targets, *args, **kwargs):
+        log = real(SimAuto, targets, *args, **kwargs)
+        SimAuto.islands = {**SimAuto.islands, 3: '', 11: '', 12: '4'}
+        return log
+    scale.iterate_to_gen_load_targets = cuts
+    try:
+        with saved_settings(), tempfile.TemporaryDirectory() as d:
+            _, sheets = shipped_hour(Path(d))
+    finally:
+        scale.iterate_to_gen_load_targets = real
+    row = group(sheets, 2, 'Load')
+    assert (row['Final MW'], row['Error MW']) == (0.0, -900.0) and row['Online Final'] == 0, row
+    assert 'cut off from the main island while scaling: 900.0 MW' in note(sheets, 2, 'Load')
+    assert group(sheets, 1, 'Load')['Final MW'] == 1190.0 and group(sheets, 1, 'Hydro')['Final MW'] == 0.0, sheets['areas']
+    assert not sheets['areas']['Note'].fillna('').str.contains('unexplained').any(), sheets['areas']
+    ex = sheets['exceptions'].set_index('ObjectID')
+    assert {'h1', 'n1', 'l2'} <= set(ex.index) and ex.loc['l2', 'Reason'] == 'cut off from the main island (Island 4, not the main island)', ex
+    assert ex.loc['n1', 'BusNum'] == 11 and ex.loc['l2', 'Final MW'] == 0.0 and ex.loc['l2', 'Final Status'] == 'Closed', ex
+    assert 'cut off' not in str(ex['Reason'].get('i1', '')), ex        # Turned off before scaling: accounted for already.
 
 if __name__ == '__main__':
     tests = [f for name, f in dict(globals()).items() if name.startswith('test_')]

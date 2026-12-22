@@ -48,18 +48,18 @@ def adjust_shunts(SimAuto: pw.SimAutoApi) -> None:
 
     # Adjust 1 shunt at a time, solve, see if any more need adjustment.
     # This helps fix situations where a bus has several shunts, and only some need to be online.
-    failed: list[str] = []
+    # Each shunt is tried once: one that overshoots the band both ways would otherwise use up every pass.
+    tried: list[str] = []
     for _ in range(SHUNT_MAX_ITERATIONS):
         df = shunt_changes()
-        df = df[~df['ObjectID'].isin(failed)]
+        df = df[~df['ObjectID'].isin(tried)]
         if len(df) == 0:
-            return # Nothing left to do! All shunt voltages within bounds.
+            return # Nothing left to try.
         # Adjust the smallest shunts first
         row_df = df.sort_values(by='MvarNom', key=abs).iloc[[0]]
-        with pw.trial(SimAuto) as t:
+        with pw.trial(SimAuto):
             pw.set_df(SimAuto, 'Shunt', row_df, ['ObjectID', 'Status'])
-        if not t.ok:
-            failed.append(row_df['ObjectID'].iloc[0])
+        tried.append(row_df['ObjectID'].iloc[0])
 
 # ------------------ Fault duty, PVQV, swing ------------------
 def get_fault_duty(SimAuto: pw.SimAutoApi) -> pd.DataFrame:

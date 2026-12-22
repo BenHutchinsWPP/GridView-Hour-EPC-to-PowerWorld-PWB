@@ -9,6 +9,7 @@ import os
 import re
 from pathlib import Path
 import traceback
+from typing import Any
 from . import hour, pw, scale
 
 def _init_worker(workers: int) -> None:
@@ -70,17 +71,18 @@ def scale_hours(todo: list[tuple[Path, Path]], workers: int, s: hour.HourSetting
     from tqdm import tqdm
     print(f'Scaling {len(todo)} hours, {workers} at a time. Each hour\'s console: {out_dir / "<hour>_Console.txt"}')
     ctx = mp.get_context('spawn')
-    pending, running, n, failed = list(todo), {}, 0, 0
+    pending, n, failed = list(todo), 0, 0
+    running: dict[Any, tuple[Any, Path, Path]] = {}     # Pipe end -> (process, EPC, console).
     seen: dict[str, int] = {}       # Hour -> its progress so far (never goes back on the bar).
     with tqdm(total=100 * len(todo), unit='%', dynamic_ncols=True, smoothing=0.05,
               bar_format='{percentage:3.0f}% |{bar}| {elapsed}<{remaining} {desc}') as bar:
         def redraw() -> None:
             hours = []
-            for _, _, gv_fp, console_fp in running.values():
+            for _, gv_fp, console_fp in running.values():
                 progress, stage = hour_progress(console_fp)
                 seen[gv_fp.stem] = max(seen.get(gv_fp.stem, 0), progress)
                 hours.append(f'{gv_fp.stem} {stage} {progress}%')
-            bar.update(100 * n + sum(seen[gv.stem] for _, _, gv, _ in running.values()) - bar.n)
+            bar.update(100 * n + sum(seen[gv.stem] for _, gv, _ in running.values()) - bar.n)
             bar.set_description_str(f'{n}/{len(todo)} done' + (f', {failed} failed' if failed else '') + ' | ' + ' | '.join(hours))
 
         while pending or running:
@@ -91,12 +93,15 @@ def scale_hours(todo: list[tuple[Path, Path]], workers: int, s: hour.HourSetting
                 p = ctx.Process(target=_worker, args=(gv_fp, out_fp, console_fp, s, workers, send))
                 p.start()
                 send.close()        # The child's end: recv then sees EOF if the child dies without sending.
-                running[p.sentinel] = (p, recv, gv_fp, console_fp)
-            for sentinel in multiprocessing.connection.wait(list(running), timeout=2.0):
-                p, recv, gv_fp, _ = running.pop(sentinel)
+                running[recv] = (p, gv_fp, console_fp)
+            # On the pipes: a child with a long error text can't exit until it is read. And on the processes: on Windows, one that
+            # dies while starting may leave its pipe open, with no EOF.
+            ready = multiprocessing.connection.wait([*running, *(p.sentinel for p, _, _ in running.values())], timeout=2.0)
+            for recv in [r for r, (p, _, _) in running.items() if r in ready or p.sentinel in ready]:
+                p, gv_fp, _ = running.pop(recv)
                 try:
-                    summary, error = recv.recv()
-                except EOFError:
+                    summary, error = recv.recv() if recv.poll() else (None, None)
+                except (EOFError, OSError):         # OSError: it died in the middle of sending.
                     summary, error = None, None
                 p.join()
                 recv.close()

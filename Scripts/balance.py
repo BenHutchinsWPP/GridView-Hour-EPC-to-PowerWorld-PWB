@@ -142,7 +142,7 @@ def run_correction(SimAuto: pw.SimAutoApi, run: scale.Run, label: str) -> bool:
         return True
     except pw.SimAutoError as e:
         print(f'WARNING: {label} stopped: {e}')
-        run.log = getattr(e, 'log', {})
+        run.log = e.log or {}      # None when it failed before its first step.
         run.add_note(f'stopped: {e}')
         return False
 

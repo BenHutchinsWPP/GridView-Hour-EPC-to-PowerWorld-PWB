@@ -167,6 +167,11 @@ def scale_hour(SimAuto: pw.SimAutoApi, gv_fp: Path, out_fp: Path, s: HourSetting
     if not pw.solve(SimAuto):
         print('WARNING: the case does not solve at the end of scaling. Saved as it is.')
         runs[-1].add_note('stopped: the case does not solve at the end')     # Status 'check'.
+    else:
+        try:
+            islands.mark_cut_off(final, targets, islands.checked_islands(SimAuto, swing_buses))
+        except Exception as e:     # Never lose the hour over its log.
+            print(f'WARNING: could not check for gens and loads cut off while scaling: {e!r}.')
     # Save the case first: a log which can't be built or written (e.g. open in Excel) mustn't cost the solved hour.
     pw.save_case(SimAuto, out_fp, s.case_format)
     summary = None

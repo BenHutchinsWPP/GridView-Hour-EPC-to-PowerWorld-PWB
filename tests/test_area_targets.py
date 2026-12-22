@@ -854,6 +854,21 @@ def test_load_targets_warns_when_an_area_is_scaled_up_steeply():
     assert df['SMW_Target'].to_dict() == {'a1': 500.0, 'b1': 300.0, 'c1': 8.0, 'd1': 100.0}     # Targets are unchanged.
     assert run([0.5, 300.0, 1.0, 100.0])[0] == ''
 
+def test_a_non_conforming_load_only_in_the_epc_is_noted_as_not_served():
+    case = loads([('l1', 1, 'Closed', 100.0, 0.0, 0.0, 10.0)]).assign(NomkV=230.0, BusName='b')
+    epc = loads([('l1', 1, 'Closed', 100.0, 0.0, 0.0, 10.0), ('n1', 1, 'Closed', 200.0, 0.0, 0.0, 20.0), ('n2', 2, 'Closed', 5.0, 0.0, 0.0, 0.0),
+                 ('n3', 1, 'Open', 70.0, 0.0, 0.0, 0.0)]).assign(NomkV=230.0, BusName='b', AGC=['YES', 'NO', 'NO', 'NO'])
+    gen = gens([('g1', 1, '1', 'Closed', 'GT', 100.0, 1000.0, 0.0)]).assign(MW=0.0, NomkV=230.0, BusName='b')
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        targets, reports = area.build_targets({'Load': epc, 'Gen': gen}, {'Load': case, 'Gen': gen})
+        sheet = hour_log.areas({'Load': case, 'Gen': gen}, reports, targets).set_index(['AreaNumber', 'Group'])
+    assert targets['Load']['SMW_Target'].to_dict() == {'l1': 100.0}
+    row: Any = sheet.loc[(1, 'Load')]
+    assert (row['Target MW'], row['Unmet MW'], row['Final MW'], row['Error MW']) == (100.0, 0.0, 100.0, 0.0), row      # Out of the totals, as every non-conforming load.
+    assert 'non-conforming only in the EPC, not served: 200.0 MW (1 load)' in row['Note'] and 'unexplained' not in row['Note'], row['Note']
+    assert 'not served: 5.0 MW' in str(sheet.loc[(2, 'Load'), 'Note'])     # An area with no other load gets a row for it.
+    assert '2 non-conforming EPC loads (205.0 MW) are not in the PWB' in out.getvalue(), out.getvalue()
+
 if __name__ == '__main__':
     tests = [f for name, f in dict(globals()).items() if name.startswith('test_')]
     for test in tests:

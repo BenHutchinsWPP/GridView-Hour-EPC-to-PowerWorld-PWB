@@ -4,8 +4,9 @@ Every SimAuto error raises SimAutoError.
 """
 from collections.abc import Iterator, Sequence
 from numbers import Integral
+import os
 from pathlib import Path
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from types import SimpleNamespace
 from typing import Any, Protocol, cast
 import pandas as pd
@@ -230,6 +231,7 @@ def solve(SimAuto: SimAutoApi) -> bool:
     if result[0] != '':
         if print_solve_errors:
             print(result[0])
+        run(SimAuto, 'EnterMode(EDIT);')     # As after a solve: a bisect's next edits may need Edit mode.
         return False
     run(SimAuto, 'EnterMode(EDIT);')
 
@@ -239,7 +241,17 @@ def solve(SimAuto: SimAutoApi) -> bool:
     return bool(max_mismatch < MVA_MISMATCH_THRESHOLD)
 
 def write_excel(fp: Path, sheets: dict[str,pd.DataFrame]) -> None:
-    """Writes one sheet per dataframe. A named index (e.g. ObjectID) is written as a column."""
+    """Writes one sheet per dataframe. A named index (e.g. ObjectID) is written as a column.
+    Written beside fp and renamed, so a process killed meanwhile never leaves half a workbook under its name."""
+    tmp_fp = fp.with_name(fp.stem + '.tmp.xlsx')        # Not *_Log.xlsx: step 03 mustn't take it for a log.
+    try:
+        _write_workbook(tmp_fp, sheets)
+        os.replace(tmp_fp, fp)
+    finally:
+        with suppress(OSError):         # Still held open after a failed write (Windows): don't hide that error.
+            tmp_fp.unlink(missing_ok=True)
+
+def _write_workbook(fp: Path, sheets: dict[str,pd.DataFrame]) -> None:
     with pd.ExcelWriter(fp, engine='openpyxl') as writer:
         for sheet_name, df in sheets.items():
             df.to_excel(writer, sheet_name=sheet_name, index=df.index.name is not None)

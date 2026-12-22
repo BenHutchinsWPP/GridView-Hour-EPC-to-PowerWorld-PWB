@@ -13,13 +13,15 @@ load to its own EPC value (topology.build_targets()).
 """
 import argparse
 from collections.abc import Callable, Sequence
+import gc
 import json
 from pathlib import Path
+import time
 from typing import Any
 import traceback
 import numpy as np
 import pandas as pd
-from Scripts import hour, hour_log, hydro, parallel, prep, pw, settings, topology
+from Scripts import hour, hour_log, hydro, islands, parallel, prep, pw, settings, topology
 from Scripts.swing import slack_buses
 
 cur_dir = Path(__file__).parent
@@ -49,9 +51,13 @@ STEPS = settings.STEPS      # ('prepare', 'scale', 'merge')
 PREP_RUN_KEYS = ('mode', 'case_format', 'create_giant_swing', 'swing_bus', 'adjust_seed_shunts',
                  'gen_terminal_voltage_control', 'compute_pvqv')
 
+# Raise it when a code change makes step 01 write another Prepared.pwb from the same inputs, so that old ones are redone.
+PREP_VERSION = 2
+
 def prep_stamp() -> dict:
     """What step 01 would make Prepared.pwb from now, as plain JSON values."""
-    stamp = {k: run[k] for k in PREP_RUN_KEYS}
+    stamp: dict[str, Any] = {k: run[k] for k in PREP_RUN_KEYS}
+    stamp['prep_version'] = PREP_VERSION
     for section in ('prep', 'topology', 'pw'):
         module = settings.MODULES[section]
         stamp[section] = {k: getattr(module, k.upper()) for k in sorted(settings.SETTINGS[section])}
@@ -139,9 +145,12 @@ def prepare() -> None:
                 raise SystemExit(f'The case did not solve after {step_name}, so it was rolled back. Fix that, or set create_giant_swing = false.')
         return result
 
+    pw.open_case(SimAuto, seed_fp)
+    if not pw.solve(SimAuto):
+        raise SystemExit(f'The seed case does not solve: {seed_fp}')
+
     if topo_mode:
         print('create_dummy_bus_aux')
-        pw.open_case(SimAuto, seed_fp)
         topology.create_dummy_bus_aux(SimAuto, dummy_bus_fp)
 
         print('create_missing_elements')
@@ -151,20 +160,24 @@ def prepare() -> None:
         pw_case_dict = topology.get_case_data(SimAuto)
         missing_dict = topology.create_missing_elements(SimAuto, gv_case_dict, pw_case_dict)
         write_prep_excel(created_elements_fp, missing_dict)
+        # Every later step keeps only what solves, so from here an unsolved case would fail each of their trials.
+        if not pw.solve(SimAuto):
+            raise SystemExit("The seed case does not solve once GridView's missing elements are created (Open): see "
+                             f'{created_elements_fp.name}.')
         save('create_missing_elements')
 
         print('fix_transformer_taps')
         log['bad_transformer_tap'] = topology.fix_transformer_taps(SimAuto)
         save('fix_transformer_taps')
 
+        print('set_created_line_shunts')
+        log['line_shunt_failed'] = topology.set_created_line_shunts(SimAuto, missing_dict['LineShunt'])
+
         print('set_branch_statuses')
         pw_case_dict = topology.get_case_data(SimAuto)
-        [log['branch_st_targets'], log['branch_st_change_failed']] = topology.set_branch_statuses(SimAuto, gv_case_dict, pw_case_dict)
+        [log['branch_st_targets'], log['branch_st_change_failed']] = topology.set_branch_statuses(
+            SimAuto, gv_case_dict, pw_case_dict, created=missing_dict['Branch']['ObjectID'])
         save('set_branch_statuses')
-    else:
-        pw.open_case(SimAuto, seed_fp)
-        if not pw.solve(SimAuto):
-            raise SystemExit(f'The seed case does not solve: {seed_fp}')
 
     if run['adjust_seed_shunts']:
         print('adjust_shunts')
@@ -190,13 +203,19 @@ def prepare() -> None:
 
     if run['create_giant_swing']:
         swing_bus = run['swing_bus']
+        main = islands.main_island_buses(SimAuto)       # create_giant_swing() takes every other bus's Slack away.
         if swing_bus == 'max_fault_duty':
             print('get_fault_duty')
             fault_df = prep.get_fault_duty(SimAuto)
             fault_df.to_csv(fault_fp, index=False)
-            swing_bus = prep.max_fault_duty_bus(fault_df)
+            fault_df = fault_df[fault_df['BusNumber'].isin(main)]
+            swing_bus = prep.max_fault_duty_bus(fault_df) if len(fault_df) else None
         elif swing_bus == 'slack':
-            swing_bus = slack_buses(SimAuto)[0]
+            swing_bus = next((b for b in slack_buses(SimAuto) if b in main), None)
+        if swing_bus not in main:
+            raise SystemExit(f'The giant swing needs a bus in the main island (IslandNumber {islands.MAIN_ISLAND}): '
+                             + (f'swing_bus = "{run["swing_bus"]}" finds none there.' if swing_bus is None else f'bus {swing_bus} is not in it, or not in the case.')
+                             + ' Set swing_bus to a bus number there.')
         print(f'create_giant_swing on bus {swing_bus}')
         log['swing'] = try_step('create_giant_swing()', lambda: prep.create_giant_swing(SimAuto, swing_bus), required=True)
     fp = save('create_giant_swing' if run['create_giant_swing'] else 'disable_area_agc')
@@ -257,6 +276,19 @@ def hours_to_scale() -> list[tuple[Path, Path]]:
             todo.append((gv_fp, out_fp))
     return todo
 
+RECONNECT_WAITS = (5, 15, 30)       # Seconds between the tries of reconnect().
+
+def reconnect() -> pw.SimAutoApi:
+    """A new PowerWorld after a failed hour, whose own may have died. Retries: the old one's seat may take a while to free."""
+    gc.collect()        # Lets go of the old one first.
+    for wait in RECONNECT_WAITS:
+        try:
+            return pw.connect()
+        except Exception as e:
+            print(f'Could not start PowerWorld: {e!r}. Trying again in {wait} s.')
+            time.sleep(wait)
+    return pw.connect()
+
 def scale_hours(workers: int = 1) -> None:
     check_inputs()
     todo = hours_to_scale()
@@ -274,15 +306,18 @@ def scale_hours(workers: int = 1) -> None:
     workers = min(workers, len(todo))
     if workers > 1:
         return parallel.scale_hours(todo, workers, hour_settings(), out_dir)
-    SimAuto = pw.connect()
+    SimAuto: pw.SimAutoApi | None = pw.connect()
     for n, (gv_fp, out_fp) in enumerate(todo, 1):
         print(f'=== {gv_fp.name} ({n} of {len(todo)}) ===')
         # Keep going with the remaining hours if one fails.
         try:
+            if SimAuto is None:
+                SimAuto = reconnect()
             hour.scale_hour(SimAuto, gv_fp, out_fp, hour_settings())
         except Exception:
             print(f'FAILED: {gv_fp.name}')
             traceback.print_exc()
+            SimAuto = None          # PowerWorld may have died with it: a new one for the next hour.
 
 # ================== Step 03: merge the hour logs ==================
 EXCEL_MAX_ROWS = 1_048_576
@@ -291,7 +326,7 @@ def merge(out_dir: Path = out_dir) -> Path:
     """
     Merges every <hour>_Log.xlsx in out_dir. Returns the workbook path ('03 Merge Reports.xlsx', beside out_dir).
     Sheets: `hours` (one row per hour, and per EPC in gv_dir with no log: Status 'no log'; Status 'incomplete' = no `main` run in its log: the hour's areas rows are still
-    merged, but show the plan; 'check' = scaled, but a later run failed or stopped, so the swing may be off its goal),
+    merged, but show the plan; 'unreadable log' = a damaged file; 'check' = scaled, but a later run failed or stopped, so the swing may be off its goal),
     then each of MERGED_SHEETS with an Hour column first. A merged sheet over Excel's row limit is written as a CSV
     beside the workbook instead, and printed.
     """
@@ -306,8 +341,14 @@ def merge(out_dir: Path = out_dir) -> Path:
     hour_rows = []
     for file in files:
         hour = file.stem[:-len('_Log')]
-        sheets = pd.read_excel(file, sheet_name=None)
-        hour_rows.append(hour_log.hour_row(hour, sheets))
+        try:
+            sheets = pd.read_excel(file, sheet_name=None)
+            row = hour_log.hour_row(hour, sheets)
+        except Exception as e:      # One damaged log mustn't cost the other hours.
+            print(f'WARNING: could not read {file.name}: {e!r}. Merging without it.')
+            hour_rows.append({**dict.fromkeys(hour_log.HOUR_COLUMNS, np.nan), 'Hour': hour, 'Status': 'unreadable log'})
+            continue
+        hour_rows.append(row)
         for name in MERGED_SHEETS:
             df = sheets.get(name)
             if df is None or df.empty:

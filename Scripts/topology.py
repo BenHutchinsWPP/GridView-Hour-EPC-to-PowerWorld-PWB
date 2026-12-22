@@ -317,6 +317,22 @@ def create_missing_elements(SimAuto: pw.SimAutoApi, left_case_dict: CaseDict, ri
 
     return missing_dict
 
+def set_created_line_shunts(SimAuto: pw.SimAutoApi, created_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Closes the line shunts which create_missing_elements() made Open (`created_df`, with their EPC statuses) and the EPC has
+    Closed. Before set_branch_statuses(), so a new line comes in with its reactors. Returns those which diverged (left Open), or
+    are not in the case (PowerWorld didn't create them).
+    """
+    closed = created_df[created_df['Status'] == 'Closed']
+    lost = missing_rows(closed, pw.get_df(SimAuto, 'LineShunt', ['ObjectID']))
+    if len(lost):
+        print(f'WARNING: {len(lost)} of the {len(closed)} line shunts to close were not created.')
+        closed = closed.drop(index=lost.index)
+    failed = pw.set_df_bisect(SimAuto, 'LineShunt', closed, ['ObjectID', 'Status'])
+    if failed:
+        print(f'WARNING: {len(failed)} of the {len(closed)} line shunts to close diverged, and stay Open.')
+    return pd.concat([closed.loc[failed], lost])
+
 def get_gv_loads(SimAuto: pw.SimAutoApi, gv_fps: list[Path], dummy_bus_fp: Path) -> pd.DataFrame:
     """
     Gathers load data from all GridView EPCs, since X1/X2/X3 etc distributed generation loads
@@ -355,6 +371,7 @@ def transformer_is_okay(df: pd.DataFrame) -> pd.Series:
             & near_one(df['NomkVTo'] / df['XFNomkVbaseTo']) & near_one(df['TapFixedTo']))
 
 def fix_transformer_taps(SimAuto: pw.SimAutoApi) -> pd.DataFrame:
+    """On the open, solved case. Returns the transformers with bad taps as they were; Fixed False: the fix diverged."""
     # In GridView, some transformer models may have transformer nominal kV and tap positions which are aggregious errors.
     # GridView doesn't have issues with this (DC Loadflow), but this certainly will cause problems in PowerWorld.
     # If Nominal kV and Tap positions are far out of range, fix them to 1.0 PU based on the bus nominal kV.
@@ -379,25 +396,32 @@ def fix_transformer_taps(SimAuto: pw.SimAutoApi) -> pd.DataFrame:
         ,TapFixedTo=1.0
         ,Tap=1.0
     )
-    pw.set_df(SimAuto, 'Branch', fix_df, ['ObjectID', 'XFNomkVbaseFrom', 'XFNomkVbaseTo', 'TapFixedFrom', 'TapFixedTo', 'Tap'])
-
-    return bad_df
+    failed = pw.set_df_bisect(SimAuto, 'Branch', fix_df, ['ObjectID', 'XFNomkVbaseFrom', 'XFNomkVbaseTo', 'TapFixedFrom', 'TapFixedTo', 'Tap'])
+    if failed:
+        print(f'WARNING: {len(failed)} of the {len(bad_df)} transformers with bad taps keep them: the case diverged with them fixed.')
+    return bad_df.assign(Fixed=~bad_df.index.isin(failed))
 
 # ------------------ Branch statuses ------------------
-def branch_status_changes(left_case_dict: CaseDict, right_case_dict: CaseDict) -> tuple[pd.DataFrame, pd.DataFrame]:
+def branch_status_changes(left_case_dict: CaseDict, right_case_dict: CaseDict,
+                          created: Collection[str] = ()) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
+    created: ObjectIDs which create_missing_elements() made (Open). They take their EPC status whatever their type.
     Returns:
         status_targets_df: branches whose status differs between the models (for reporting).
         changes_df: ['ObjectID', 'Status', 'StatusLeft'] for right-model branches which need a status change.
     """
     def branches(case_dict: CaseDict) -> pd.DataFrame:
         # Get Transformer and Non-Transformer branch statuses by ObjectID.
-        df = pd.concat([case_dict[k]['df'][['ObjectID','Status','BranchDeviceType']] for k in ('Branch', 'Transformer')], ignore_index=True)
-        # GridView may drop some branch types from its EPC exports. Exclude them from the status changes.
-        return df[~df['BranchDeviceType'].isin(UNSUPPORTED_GV_BRANCH_TYPES)].drop(columns=['BranchDeviceType'])
+        return pd.concat([case_dict[k]['df'][['ObjectID','Status','BranchDeviceType']] for k in ('Branch', 'Transformer')], ignore_index=True)
+
+    # GridView may drop some branch types from its EPC exports. Exclude them from the status changes, by the right model's
+    # type only: the EPC may type the same branch otherwise, and it must not look missing there.
+    right_df = branches(right_case_dict)
+    unsupported = right_df['BranchDeviceType'].isin(UNSUPPORTED_GV_BRANCH_TYPES) & ~right_df['ObjectID'].isin(created)
+    right_df = right_df[~unsupported].drop(columns=['BranchDeviceType'])
 
     # right df, with ['ObjectID', 'Status', 'StatusLeft']
-    merged_df = branches(right_case_dict).merge(branches(left_case_dict), on='ObjectID', how='left', suffixes=('', 'Left'))
+    merged_df = right_df.merge(branches(left_case_dict).drop(columns=['BranchDeviceType']), on='ObjectID', how='left', suffixes=('', 'Left'))
 
     # Save a copy of the status targets for reporting purposes.
     status_targets_df = merged_df[merged_df['Status'] != merged_df['StatusLeft']].sort_values(by='StatusLeft')
@@ -408,12 +432,13 @@ def branch_status_changes(left_case_dict: CaseDict, right_case_dict: CaseDict) -
 
     return status_targets_df, changes_df
 
-def set_branch_statuses(SimAuto: pw.SimAutoApi, left_case_dict: CaseDict, right_case_dict: CaseDict) -> list[pd.DataFrame]:
+def set_branch_statuses(SimAuto: pw.SimAutoApi, left_case_dict: CaseDict, right_case_dict: CaseDict, created: Collection[str] = ()) -> list[pd.DataFrame]:
     """
     With the "Right" case open, sets the "Right" model branch statuses to match those from the "Left" model.
+    created: see branch_status_changes().
     Returns [status_targets_df, fail_df].
     """
-    status_targets_df, changes_df = branch_status_changes(left_case_dict, right_case_dict)
+    status_targets_df, changes_df = branch_status_changes(left_case_dict, right_case_dict, created)
     failed = pw.set_df_bisect(SimAuto, 'Branch', changes_df.assign(Status=changes_df['StatusLeft']), ['ObjectID', 'Status'])
     return [status_targets_df, changes_df.loc[failed]]
 

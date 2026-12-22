@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from helpers import cell, FakeSimAuto, SwingSimAuto, gens, load_step_02, loads, module_settings, saved_settings, targets_df
-from Scripts import pw, prep, scale, settings, topology, case_tables, area_gen
+from Scripts import islands, pw, prep, scale, settings, topology, case_tables, area_gen
 
 def test_set_df_bisect_returns_failures_and_rolls_them_back():
     sa = FakeSimAuto(bad={'b2', 'b5'})
@@ -476,6 +476,85 @@ def test_epc_only_elements_lists_closed_gens_and_loads_the_case_lacks():
     empty = {t: gv[t].iloc[:0] for t in gv}
     with contextlib.redirect_stdout(io.StringIO()):
         assert len(topology.epc_only_elements(gv, empty)) == 7
+
+def test_a_branch_typed_otherwise_in_the_epc_is_not_missing_there():
+    def case(rows):
+        return {'Branch': {'df': pd.DataFrame(rows, columns=['ObjectID', 'Status', 'BranchDeviceType'])},
+                'Transformer': {'df': pd.DataFrame(columns=['ObjectID', 'Status', 'BranchDeviceType'])}}
+    gv = case([('b1', 'Closed', 'ZBR'), ('b2', 'Open', 'Breaker')])
+    pwb = case([('b1', 'Closed', 'Line'), ('b2', 'Closed', 'Line'), ('b3', 'Closed', 'ZBR'), ('b4', 'Closed', 'Line')])
+    _, changes = topology.branch_status_changes(gv, pwb)
+    assert changes.set_index('ObjectID')['StatusLeft'].to_dict() == {'b2': 'Open', 'b4': 'Open'}, changes
+    # One created from the EPC takes its EPC status, whatever its type.
+    gv, pwb = case([('z1', 'Closed', 'ZBR'), ('z2', 'Closed', 'ZBR')]), case([('z1', 'Open', 'ZBR'), ('z2', 'Open', 'ZBR')])
+    _, changes = topology.branch_status_changes(gv, pwb, created=['z1'])
+    assert changes.set_index('ObjectID')['StatusLeft'].to_dict() == {'z1': 'Closed'}, changes
+
+def test_one_tap_fix_that_diverges_costs_only_itself():
+    class Taps(FakeSimAuto):
+        def GetParametersMultipleElementRect(self, table, fields, filter_group):
+            if table != 'Branch':
+                return super().GetParametersMultipleElementRect(table, fields, filter_group)
+            return ('', [[t if f == 'ObjectID' else '230' if 'kV' in f else '1.0' if t == 'ok' else '1.5' for f in fields] for t in ('ok', 't1', 't2', 't3')])
+        def GetFieldList(self, table):
+            err, rows = super().GetFieldList(table)
+            return err, rows + [[f'{table}:{f}', f, 'Real', f, f, 'YES'] for f in ('NomkVFrom', 'NomkVTo', 'Tap')]
+        def RunScriptCommand(self, command):
+            self.mode = command if command.startswith('EnterMode') else getattr(self, 'mode', '')
+            return super().RunScriptCommand(command)
+        def ChangeParametersMultipleElementRect(self, table, fields, rows):
+            assert getattr(self, 'mode', '') in ('', 'EnterMode(EDIT);')       # After a diverged solve too.
+            return super().ChangeParametersMultipleElementRect(table, fields, rows)
+    pw.clear_field_types()
+    sa = Taps(bad={'t2'})
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        df = topology.fix_transformer_taps(sa)
+    pw.clear_field_types()
+    assert df.set_index('ObjectID')['Fixed'].to_dict() == {'t1': True, 't2': False, 't3': True}, df
+    assert {k for _, k in sa.applied} == {'t1', 't3'} and '1 of the 3 transformers' in out.getvalue()
+
+def test_created_line_shunts_take_their_epc_status():
+    created = pd.DataFrame({'ObjectID': ['r1', 'r2', 'r3', 'r4'], 'Status': ['Closed', 'Open', 'Closed', 'Closed'], 'MvarNom': -50.0})
+    class WithShunts(FakeSimAuto):
+        def GetParametersMultipleElementRect(self, table, fields, filter_group):
+            return ('', [['r1'], ['r2'], ['r3']]) if table == 'LineShunt' else super().GetParametersMultipleElementRect(table, fields, filter_group)
+    sa = WithShunts(bad={'r3'})
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        failed = topology.set_created_line_shunts(sa, created)
+    assert sa.applied == {('LineShunt', 'r1'): {'ObjectID': 'r1', 'Status': 'Closed'}}, sa.applied
+    assert failed['ObjectID'].tolist() == ['r3', 'r4'] and '1 of the 3 line shunts to close were not created' in out.getvalue(), failed
+
+def test_adjust_shunts_does_not_spend_its_passes_on_one_shunt():
+    class Bouncing(FakeSimAuto):
+        """c1 is too low Open and too high Closed; c2 is fixed by closing. Closing both at once diverges."""
+        def status(self, oid):
+            return self.applied.get(('Shunt', oid), {}).get('Status', 'Open')
+        def ChangeParametersMultipleElementRect(self, table, fields, rows):
+            self.both = len(rows) == 2
+            return super().ChangeParametersMultipleElementRect(table, fields, rows)
+        def diverged(self):
+            return self.both
+        def GetParametersMultipleElementRect(self, table, fields, filter_group):
+            if table != 'Shunt':
+                return super().GetParametersMultipleElementRect(table, fields, filter_group)
+            rows = [{'ObjectID': 'c1', 'MvarNom': '10', 'Status': self.status('c1'), 'Vpu': '0.91' if self.status('c1') == 'Open' else '1.09'},
+                    {'ObjectID': 'c2', 'MvarNom': '50', 'Status': self.status('c2'), 'Vpu': '0.90' if self.status('c2') == 'Open' else '1.0'}]
+            return ('', [[r[f] for f in fields] for r in rows])
+    sa = Bouncing()
+    with contextlib.redirect_stdout(io.StringIO()):
+        prep.adjust_shunts(sa)
+    assert sa.status('c2') == 'Closed', sa.applied
+
+def test_terminal_voltage_control_switches_line_drop_compensation_off():
+    text = (Path(__file__).resolve().parents[1] / 'Scripts' / 'GenTerminalVoltageControl.aux').read_text()
+    assert '"Gen_Line_Drop" 1 "UseLineDrop" "=" "YES"' in text
+    assert 'SetData(Gen,[VoltSet, UseLineDrop],[@Vpu, NO],"Gen_Line_Drop");' in text
+
+def test_main_island_buses_leaves_out_other_and_blank_islands():
+    gen = gens([(f'g{i}', 1, '1', 'Closed', 'GT', 1.0, 2.0, 0.0) for i in (1, 2, 3)]).assign(BusNum=[1, 2, 3], MW=0.0)
+    sa = SwingSimAuto(gen, loads([('l1', 1, 'Closed', 1.0, 0.0, 0.0, 0.0)]).assign(BusNum=4))
+    sa.islands = {2: '2', 3: ''}
+    assert islands.main_island_buses(sa) == {1, 4}
 
 if __name__ == '__main__':
     tests = [f for name, f in dict(globals()).items() if name.startswith('test_')]
