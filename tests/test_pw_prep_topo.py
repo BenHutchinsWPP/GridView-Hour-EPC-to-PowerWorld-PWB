@@ -1,5 +1,5 @@
 """
-Tests for pw.py, prep.py, topo.py and settings.py. Needs no PowerWorld.
+Tests for pw.py, prep.py, topology.py and settings.py. Needs no PowerWorld.
     python tests/test_pw_prep_topo.py      (all tests: python tests/run.py [name part])
 """
 import contextlib
@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from helpers import cell, FakeSimAuto, SwingSimAuto, gens, load_step_02, loads, module_settings, saved_settings, targets_df
-from Scripts import pw, prep, scale, area, settings, topo
+from Scripts import pw, prep, scale, settings, topology, case_tables, area_gen
 
 def test_set_df_bisect_returns_failures_and_rolls_them_back():
     sa = FakeSimAuto(bad={'b2', 'b5'})
@@ -48,7 +48,7 @@ def test_suggested_shunt_status():
 def test_transformer_is_okay_flags_low_fixed_taps():
     df = pd.DataFrame({'Tap': [1.0, 1.0], 'NomkVFrom': 230.0, 'XFNomkVbaseFrom': 230.0, 'NomkVTo': 115.0, 'XFNomkVbaseTo': 115.0,
                        'TapFixedFrom': [1.0, 0.5], 'TapFixedTo': 1.0})
-    assert topo.transformer_is_okay(df).tolist() == [True, False]
+    assert topology.transformer_is_okay(df).tolist() == [True, False]
 
 def test_branch_status_changes():
     def case(rows):
@@ -56,7 +56,7 @@ def test_branch_status_changes():
         return {'Branch': {'df': df}, 'Transformer': {'df': df.iloc[0:0]}}
     right = case([['a', 'Closed', 'Line'], ['b', 'Closed', 'Line'], ['c', 'Closed', 'Line'], ['f', 'Closed', 'Fuse']])
     left = case([['a', 'Closed', 'Line'], ['b', 'Open', 'Line']])
-    _, changes = topo.branch_status_changes(left, right)
+    _, changes = topology.branch_status_changes(left, right)
     assert changes.set_index('ObjectID')['StatusLeft'].to_dict() == {'b': 'Open', 'c': 'Open'}  # Fuse ignored.
 
 def test_build_targets():
@@ -64,7 +64,7 @@ def test_build_targets():
     case_gen = pd.DataFrame({'ObjectID': ['g1', 'g2', 'g3'], 'BusNum': [1, 2, 3], 'ID': '1', 'Status': ['Closed', 'Open', 'Closed'], 'MWSetPoint': [10.0, 7.0, 5.0], **common})
     gv_gen = pd.DataFrame({'ObjectID': ['g1', 'g2'], 'BusNum': [1, 2], 'ID': '1', 'Status': ['Closed', 'Open'], 'MWSetPoint': [20.0, 9.0], **common})
     load = lambda ids: pd.DataFrame({'ObjectID': ids, 'BusNum': 1, 'ID': '1', 'Status': 'Closed', 'SMW': 50.0, 'SMvar': 5.0, 'IMW': 0.0, 'IMvar': 0.0, 'ZMW': 0.0, 'ZMvar': 0.0, 'DistStatus': 'Closed', 'DistMWInput': 3.0, 'DistMvarInput': 1.0, **common})
-    targets = topo.build_targets({'Gen': gv_gen, 'Load': load(['l1'])}, {'Gen': case_gen, 'Load': load(['l1', 'l2'])})
+    targets = topology.build_targets({'Gen': gv_gen, 'Load': load(['l1'])}, {'Gen': case_gen, 'Load': load(['l1', 'l2'])})
     gen, ld = targets['Gen'], targets['Load']
 
     assert gen.loc['g1', 'MWSetPoint_Target'] == 20 and gen.loc['g1', 'MWSetPoint_Seed'] == 10
@@ -91,11 +91,11 @@ def test_topology_targets_never_scale_the_swing():
     case_gen = pd.DataFrame({'ObjectID': ['g1', 'g2', 'sw'], 'BusNum': [1, 2, 99], 'ID': ['1', '1', 'xx'], 'Status': 'Closed', 'MWSetPoint': [10.0, 5.0, 300.0], **common})
     gv_gen = pd.DataFrame({'ObjectID': ['g1', 'g2'], 'BusNum': [1, 2], 'ID': '1', 'Status': ['Closed', 'Open'], 'MWSetPoint': [20.0, 0.0], **common})
     load = pd.DataFrame({'ObjectID': ['l1'], 'BusNum': 1, 'ID': '1', 'Status': 'Closed', 'SMW': 50.0, 'SMvar': 5.0, 'IMW': 0.0, 'IMvar': 0.0, 'ZMW': 0.0, 'ZMvar': 0.0, 'DistStatus': 'Closed', 'DistMWInput': 3.0, 'DistMvarInput': 1.0, **common})
-    gen = topo.build_targets({'Gen': gv_gen, 'Load': load}, {'Gen': case_gen, 'Load': load}, swing_buses=[2])['Gen']
+    gen = topology.build_targets({'Gen': gv_gen, 'Load': load}, {'Gen': case_gen, 'Load': load}, swing_buses=[2])['Gen']
     # The giant swing, and the gen on the slack bus (bus 2), are excluded and kept Closed even though the EPC has g2 Open.
     assert gen['ExclusionReason'].tolist() == ['', 'Swing Unit', 'Swing Unit']
     assert gen['Status_Target'].tolist() == ['Closed', 'Closed', 'Closed']
-    assert topo.build_targets({'Gen': gv_gen, 'Load': load}, {'Gen': case_gen, 'Load': load})['Gen']['ExclusionReason'].tolist() == ['', '', 'Swing Unit']
+    assert topology.build_targets({'Gen': gv_gen, 'Load': load}, {'Gen': case_gen, 'Load': load})['Gen']['ExclusionReason'].tolist() == ['', '', 'Swing Unit']
 
 def test_repo_settings_file_loads():
     with saved_settings():
@@ -123,7 +123,7 @@ def test_settings_reject_a_unit_type_which_is_both_manual_and_load():
 
 def test_settings_apply_and_reject():
     import tempfile
-    saved = (scale.EXCLUDE_VMIN, dict(area.UNIT_GENTYPE), set(area.CAPACITY_TYPES), list(area.GEN_TYPES))
+    saved = (scale.EXCLUDE_VMIN, dict(case_tables.UNIT_GENTYPE), set(area_gen.CAPACITY_TYPES), list(case_tables.GEN_TYPES))
     with tempfile.TemporaryDirectory() as d:
         fp = Path(d) / 's.toml'
         try:
@@ -132,12 +132,12 @@ def test_settings_apply_and_reject():
                           '[area.unit_gentype]\nps = "Pumped"\nHY = "fuel"\n')
             run = settings.load(fp)
             assert run['mode'] == 'topology' and run['balance_swing'] is True     # Default filled in.
-            assert scale.EXCLUDE_VMIN == 0.7 and area.CAPACITY_TYPES == {'Wind'}
-            assert area.UNIT_GENTYPE['PS'] == 'Pumped' and area.UNIT_GENTYPE['HY'] is None and area.UNIT_GENTYPE['GT'] == 'Thermal'
+            assert scale.EXCLUDE_VMIN == 0.7 and area_gen.CAPACITY_TYPES == {'Wind'}
+            assert case_tables.UNIT_GENTYPE['PS'] == 'Pumped' and case_tables.UNIT_GENTYPE['HY'] is None and case_tables.UNIT_GENTYPE['GT'] == 'Thermal'
             # The setting reaches code which reads it at call time.
             gen = targets_df(ObjectID=['g1'], BusNum=[1])
             assert scale.voltage_ok(gen, pd.Series({1: 0.75})).tolist() == [True]
-            scale.EXCLUDE_VMIN, area.UNIT_GENTYPE, area.CAPACITY_TYPES, area.GEN_TYPES = saved[0], dict(saved[1]), set(saved[2]), list(saved[3])
+            scale.EXCLUDE_VMIN, case_tables.UNIT_GENTYPE, area_gen.CAPACITY_TYPES, case_tables.GEN_TYPES = saved[0], dict(saved[1]), set(saved[2]), list(saved[3])
             for bad in ['[run]\nmode = "x"\n', '[run]\nmodee = "area"\n', '[scale]\nnope = 1\n', '[nope]\n',
                         '[area.unit_gentype]\nPS = "Pumped"\n', '[run]\nswing_bus = true\n', '[scale]\nexclude_vmin = "low"\n',
                         '[run]\nbalance_swing = 1\n', '[scale]\nstatus = {}\n', '[area]\ncapacity_types = "Wind"\n']:
@@ -148,7 +148,7 @@ def test_settings_apply_and_reject():
                 except ValueError:
                     pass
         finally:
-            scale.EXCLUDE_VMIN, area.UNIT_GENTYPE, area.CAPACITY_TYPES, area.GEN_TYPES = saved
+            scale.EXCLUDE_VMIN, case_tables.UNIT_GENTYPE, area_gen.CAPACITY_TYPES, case_tables.GEN_TYPES = saved
 
 def test_trial_refuses_to_nest():
     sa = FakeSimAuto()
@@ -183,7 +183,7 @@ def test_settings_allowed_keys_are_the_shipped_files_keys():
             assert '# max_workers =' in text     # Commented out in the file: the default is the CPU count.
             shipped.add('max_workers')
         assert shipped == keys, (section, shipped ^ keys)
-        assert all(hasattr(settings.MODULES[section], k.upper()) for k in keys), section
+        assert all(hasattr(settings.home(section, k), k.upper()) for k in keys), section
 
 def test_settings_reject_values_that_hang_or_disable_the_engine_and_change_nothing():
     first = '[topology]\ntap_threshold = 0.3\n'      # Valid, and read before the bad value: must not stick either.
@@ -243,7 +243,7 @@ def test_loading_step_02_leaves_the_owners_settings_out_of_the_tests():
                 step = load_step_02(Path(d), 'area')
             finally:
                 settings.load.__defaults__ = real
-            assert module_settings() == before and area.COMMIT is True and area.MAKEUP is True
+            assert module_settings() == before and area_gen.COMMIT is True and area_gen.MAKEUP is True
             assert step.run == dict(settings.RUN_DEFAULTS, mode='area')
         assert (pw.print_opened, pw.print_solve_errors) == flags
         pw.print_opened, pw.print_solve_errors = original
@@ -461,7 +461,7 @@ def test_epc_only_elements_lists_closed_gens_and_loads_the_case_lacks():
     case = {'Gen': gv['Gen'][gv['Gen']['ObjectID'] == 'g5'], 'Load': gv['Load'][gv['Load']['ObjectID'] == 'l6']}
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        df = topo.epc_only_elements(gv, case)
+        df = topology.epc_only_elements(gv, case)
     assert list(df.columns) == ['Table', 'ObjectID', 'BusNum', 'BusName', 'ID', 'MW']
     assert df[['Table', 'ObjectID', 'MW']].values.tolist() == [['Gen', 'g2', -80.0], ['Gen', 'g1', 50.0], ['Load', 'l2', -30.0],
                                                                ['Load', 'l1', 5.0], ['Load', 'l5', 0.0]]
@@ -470,12 +470,12 @@ def test_epc_only_elements_lists_closed_gens_and_loads_the_case_lacks():
     # Nothing missing: no rows, the same columns, no warning.
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        none = topo.epc_only_elements(gv, gv)
+        none = topology.epc_only_elements(gv, gv)
     assert list(none.columns) == list(df.columns) and len(none) == 0 and out.getvalue() == ''
     # An empty case lacks everything.
     empty = {t: gv[t].iloc[:0] for t in gv}
     with contextlib.redirect_stdout(io.StringIO()):
-        assert len(topo.epc_only_elements(gv, empty)) == 7
+        assert len(topology.epc_only_elements(gv, empty)) == 7
 
 if __name__ == '__main__':
     tests = [f for name, f in dict(globals()).items() if name.startswith('test_')]

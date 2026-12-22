@@ -8,13 +8,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from helpers import cell, FakeSimAuto, SwingSimAuto, gens, loads, results, saved_settings
-from Scripts import scale, area, topo
+from Scripts import scale, area, balance, hour_log, topology, islands, case_tables, area_load, area_gen, hour
 
 def test_classify_gen_type():
     df = pd.DataFrame({
         'UnitTypeCode': ['HY', 'UN', 'PV (Photovoltaic)', 'OT', '', 'SC', 'ZZ', 'BA', 'w2', None],
         'FuelTypeCode': ['WAT', 'NG', '', 'SUN', '', 'NG', 'WND', 'MWH', '', None]})
-    assert area.classify_gen_type(df).tolist() == [
+    assert case_tables.classify_gen_type(df).tolist() == [
         'Hydro', 'Thermal', 'Solar', 'Solar', 'Unknown', 'Unknown', 'Wind', 'Battery Storage', 'Wind', 'Unknown']
 
 def test_load_targets():
@@ -24,7 +24,7 @@ def test_load_targets():
                   ('n1', 3, 'Closed', 10.0, 0.0, 0.0, 1.0)])
     epc = loads([('l1', 1, 'Closed', 200.0, 0.0, 0.0, 30.0), ('X1', 1, 'Closed', 100.0, 0.0, 0.0, 10.0),
                  ('m1', 2, 'Closed', 30.0, 0.0, 0.0, 3.0), ('m2', 2, 'Open', 99.0, 0.0, 0.0, 9.0)])
-    df, report = area.load_targets(epc, case)
+    df, report = area_load.load_targets(epc, case)
     assert 'lo' not in df.index                                              # Open loads aren't scaled.
     # l1 starts from its EPC value (200), l2 from its seed (100): together they already make the 300 MW target.
     assert df['SMW_Target'].to_dict() == {'l1': 200.0, 'l2': 100.0, 'm1': 30.0, 'm2': 0.0, 'n1': 0.0}
@@ -41,7 +41,7 @@ def test_epc_loads_count_smw_and_smvar_only():
     # EPC l1 is S 100 + I 20 + Z 30 (Mvar 10/2/3): only the 100 MW / 10 Mvar count, in the area target and in the load's target.
     case = loads([('l1', 1, 'Closed', 80.0, 0.0, 0.0, 8.0)])
     epc = loads([('l1', 1, 'Closed', 100.0, 20.0, 30.0, 10.0)]).assign(IMvar=2.0, ZMvar=3.0)
-    df, report = area.load_targets(epc, case)
+    df, report = area_load.load_targets(epc, case)
     r = report.set_index('AreaNumber')
     assert r.loc[1, 'Target MW'] == 100 and r.loc[1, 'Target Mvar'] == 10
     assert df.loc['l1', 'SMW_Target'] == 100 and df.loc['l1', 'SMvar_Target'] == 10
@@ -56,7 +56,7 @@ def test_a_blank_epc_smw_counts_as_0():
 def test_nonconforming_basis_is_the_epc_smw_only():
     case = loads([('s1', 1, 'Closed', 7.0, 0.0, 0.0, 1.0)])
     epc = loads([('s1', 1, 'Closed', 100.0, 20.0, 30.0, 10.0)]).assign(IMvar=2.0, ZMvar=3.0)
-    df = area.nonconforming_targets(epc, case)
+    df = area_load.nonconforming_targets(epc, case)
     assert df.loc['s1', 'Basis MW'] == 100 and df.loc['s1', 'Basis Mvar'] == 10 and df.loc['s1', 'SMW_Target'] == 100
     assert bool((df.loc['s1', ['IMW_Target', 'ZMW_Target', 'IMvar_Target', 'ZMvar_Target']] == 0).all())
 
@@ -65,14 +65,14 @@ def test_topology_targets_take_the_epc_smw_and_zero_its_i_and_z():
     load = lambda **kw: pd.DataFrame({'ObjectID': ['l1'], 'BusNum': 1, 'ID': '1', 'Status': 'Closed', 'SMW': 50.0, 'SMvar': 5.0, 'IMW': 0.0, 'IMvar': 0.0,
                                       'ZMW': 0.0, 'ZMvar': 0.0, 'DistStatus': 'Closed', 'DistMWInput': 3.0, 'DistMvarInput': 1.0, **common, **kw})
     gen = pd.DataFrame(columns=['ObjectID', 'BusNum', 'ID', 'Status', 'MWSetPoint', 'BusName', 'NomkV'])
-    ld = topo.build_targets({'Gen': gen, 'Load': load(SMW=100.0, SMvar=10.0, IMW=20.0, IMvar=2.0, ZMW=30.0, ZMvar=3.0)}, {'Gen': gen, 'Load': load()})['Load']
+    ld = topology.build_targets({'Gen': gen, 'Load': load(SMW=100.0, SMvar=10.0, IMW=20.0, IMvar=2.0, ZMW=30.0, ZMvar=3.0)}, {'Gen': gen, 'Load': load()})['Load']
     assert ld.loc['l1', 'SMW_Target'] == 100 and ld.loc['l1', 'SMvar_Target'] == 10
     assert bool((ld.loc['l1', ['IMW_Target', 'IMvar_Target', 'ZMW_Target', 'ZMvar_Target', 'DistMWInput_Target']] == 0).all())
 
 def test_load_targets_area_with_no_seed_load_is_unmet():
     case = loads([('l1', 1, 'Open', 10.0, 0.0, 0.0, 0.0)])
     epc = loads([('l1', 1, 'Closed', 40.0, 0.0, 0.0, 0.0)])
-    df, report = area.load_targets(epc, case)
+    df, report = area_load.load_targets(epc, case)
     assert len(df) == 0 and report.set_index('AreaNumber').loc[1, 'Unmet MW'] == 40
 
 def test_gen_targets():
@@ -87,8 +87,8 @@ def test_gen_targets():
                 ('e5', 1, '5', 'Open', 'GT', 90.0, 100.0, 0.0),
                 ('a', 2, '1', 'Closed', 'GT', 70.0, 100.0, 0.0), ('b', 2, '2', 'Open', 'GT', 50.0, 100.0, 0.0)])
     with saved_settings():
-        area.MAKEUP = False
-        df, report = area.gen_targets(epc, case)
+        area_gen.MAKEUP = False
+        df, report = area_gen.gen_targets(epc, case)
     assert 'xx' not in df.index and 'to' not in df.index                    # Swing, and gens offline before and after.
     # Wind, storage: capacity types, all on at the same %. Hydro (a match type) with nothing to scale: committed like
     # Thermal (h2 alone covers 200 / 0.9). Thermal 0 MW: off. Matched area 2: EPC statuses and values.
@@ -99,7 +99,7 @@ def test_gen_targets():
     assert r[(1, 'Wind')] == 50 and r[(1, 'Solar')] == 25 and r[(1, 'Hydro')] == 0 and r[(1, 'Thermal')] == 0
     # With make-up: Wind's 50 MW (capped) and Solar's 25 MW (no PWB units) go onto area 1's online Hydro (h2).
     # Storage (charging) takes none; area 2 is untouched. Unmet still says what each bucket's own units couldn't take.
-    df, report = area.gen_targets(epc, case)
+    df, report = area_gen.gen_targets(epc, case)
     assert df['MWSetPoint_Target'].to_dict() == {'h1': 0.0, 'h2': 275.0, 'w1': 50.0, 'w2': 50.0, 'b1': -10.0, 'b2': -30.0,
                                                  't1': 0.0, 'a': 70.0, 'b': 0.0}
     r = report.set_index(['AreaNumber', 'GenType'])
@@ -112,7 +112,7 @@ def test_plan_makeup_commits_offline_units_and_follows_storage_down():
     case = gens([('t1', 1, '1', 'Closed', 'GT', 100.0, 120.0, 0.0), ('t2', 1, '2', 'Open', 'GT', 0.0, 500.0, 0.0)])
     epc = gens([('t1', 1, '1', 'Closed', 'GT', 100.0, 120.0, 0.0), ('t2', 1, '2', 'Open', 'GT', 0.0, 500.0, 0.0),
                 ('s1', 1, '3', 'Closed', 'PV', 300.0, 300.0, 0.0)])
-    df, report = area.gen_targets(epc, case)
+    df, report = area_gen.gen_targets(epc, case)
     assert abs(df['MWSetPoint_Target'].sum() - 400.0) < 1e-6 and df.loc['t2', 'Status_Target'] == 'Closed'
     r = report.set_index(['AreaNumber', 'GenType'])
     assert r.loc[(1, 'Solar'), 'Unmet MW'] == 300 and abs(cell(r, (1, 'Thermal'), 'Make-up MW') - 300.0) < 1e-6
@@ -122,7 +122,7 @@ def test_plan_makeup_commits_offline_units_and_follows_storage_down():
                  ('h1', 1, '3', 'Closed', 'HY', 100.0, 1000.0, 0.0)])
     epc = gens([('e1', 1, '9', 'Closed', 'BA', -300.0, 300.0, -300.0), ('t1', 1, '2', 'Closed', 'GT', 500.0, 1000.0, 0.0),
                 ('h1', 1, '3', 'Closed', 'HY', 100.0, 1000.0, 0.0)])
-    df, report = area.gen_targets(epc, case)
+    df, report = area_gen.gen_targets(epc, case)
     assert df['MWSetPoint_Target'].round(6).to_dict() == {'b1': -100.0, 't1': round(500 - 200 * 5 / 6, 6), 'h1': round(100 - 200 / 6, 6)}
     assert abs(df['MWSetPoint_Target'].sum() - 300.0) < 1e-6                     # The EPC's net: -300 + 500 + 100.
 
@@ -132,7 +132,7 @@ def test_load_targets_scale_positive_and_negative_separately():
                   ('dc', 1, 'Closed', -500.0, 0.0, 0.0, 0.0)])
     # The negative EPC load is the PWB's dc load (same key), so it isn't netted as EPC-only.
     epc = loads([('e1', 1, 'Closed', 300.0, 0.0, 0.0, 300.0), ('dc', 1, 'Closed', -400.0, 0.0, 0.0, -50.0)])
-    df, report = area.load_targets(epc, case)
+    df, report = area_load.load_targets(epc, case)
     assert df['SMW_Target'].to_dict() == {'l1': 200.0, 'l2': 100.0, 'dc': -400.0}
     # Mvar -: dc starts from its EPC -50, l2 from its seed -98; together they scale to the EPC's -50.
     assert {k: round(v, 6) for k, v in df['SMvar_Target'].items()} == {'l1': 300.0, 'l2': round(-50 * 98 / 148, 6), 'dc': round(-50 * 50 / 148, 6)}
@@ -145,7 +145,7 @@ def test_epc_only_negative_loads_are_netted_into_the_positive_load():
     case = loads([('l1', 1, 'Closed', 80.0, 0.0, 0.0, 10.0), ('n1', 1, 'Closed', -20.0, 0.0, 0.0, 0.0)])
     epc = loads([('l1', 1, 'Closed', 100.0, 0.0, 0.0, 20.0), ('n1', 1, 'Closed', -10.0, 0.0, 0.0, 0.0),
                  ('X1', 1, 'Closed', -30.0, 0.0, 0.0, -5.0)])
-    df, report = area.load_targets(epc, case)
+    df, report = area_load.load_targets(epc, case)
     assert df['SMW_Target'].to_dict() == {'l1': 70.0, 'n1': -10.0}      # n1 is in both cases: matched as a negative load.
     assert df.loc['l1', 'SMvar_Target'] == 15.0
     r = report.iloc[0]
@@ -155,21 +155,21 @@ def test_epc_only_negative_loads_are_netted_into_the_positive_load():
 def test_load_targets_mvar_spread_by_mw_when_no_positive_mvar():
     case = loads([('l1', 1, 'Closed', 10.0, 0.0, 0.0, 0.0), ('l2', 1, 'Closed', 20.0, 0.0, 0.0, 0.0)])
     epc = loads([('e1', 1, 'Closed', 30.0, 0.0, 0.0, 30.0)])
-    df, _ = area.load_targets(epc, case)
+    df, _ = area_load.load_targets(epc, case)
     assert df['SMvar_Target'].tolist() == [10.0, 20.0]
 
 def test_load_targets_negative_target_with_no_negative_seed_load_is_unmet():
     # n1 is in both cases (not EPC-only), negative in the EPC but offline in the PWB: nothing negative to place it on.
     case = loads([('l1', 1, 'Closed', 10.0, 0.0, 0.0, 0.0), ('n1', 1, 'Open', 0.0, 0.0, 0.0, 0.0)])
     epc = loads([('l1', 1, 'Closed', 20.0, 0.0, 0.0, 0.0), ('n1', 1, 'Closed', -30.0, 0.0, 0.0, 0.0)])
-    df, report = area.load_targets(epc, case)
+    df, report = area_load.load_targets(epc, case)
     assert df['SMW_Target'].tolist() == [20.0]
     assert report['Unmet MW -'].tolist() == [-30.0] and report['Unmet MW +'].tolist() == [0.0]
 
 def test_gen_targets_leave_dc_ties_alone():
     case = gens([('d1', 1, '1', 'Closed', 'DC', 300.0, 500.0, -500.0), ('g1', 1, '2', 'Closed', 'GT', 0.0, 100.0, 0.0)])
     epc = gens([('d1', 1, '1', 'Closed', 'DC', -400.0, 500.0, -500.0), ('g2', 1, '2', 'Closed', 'GT', 60.0, 100.0, 0.0)])
-    df, report = area.gen_targets(epc, case)
+    df, report = area_gen.gen_targets(epc, case)
     assert df.index.tolist() == ['g1'] and df.loc['g1', 'MWSetPoint_Target'] == 60
     assert report['GenType'].tolist() == ['Thermal']
 
@@ -189,7 +189,7 @@ def test_load_units_are_area_load_keyed_ones_set_to_the_epc():
     assert g.loc['m1', ['Method', 'MWSetPoint_Target', 'Status_Target']].tolist() == ['EPC 1:1', -120.0, 'Closed']
     # l1 (basis: its EPC 150) and m2 (seed 50) make 200 MW: scaled by 180 / 200.
     assert abs(l.loc['l1', 'SMW_Target'] - 135.0) < 1e-9 and 'm2' not in l.index
-    assert g.loc['m2', ['Method', 'GenType', 'Status_Target']].tolist() == ['Scaled as load', area.LOAD_UNIT, 'Closed']
+    assert g.loc['m2', ['Method', 'GenType', 'Status_Target']].tolist() == ['Scaled as load', case_tables.LOAD_UNIT, 'Closed']
     assert abs(g.loc['m2', 'MWSetPoint_Target'] + 45.0) < 1e-9 and 'm3' not in g.index
     assert l.loc['l1', 'SMvar_Target'] == 15.0                                # m2 takes no Mvar share.
     # Generation: t1's own target, and no motor MW in any GenType group.
@@ -197,26 +197,26 @@ def test_load_units_are_area_load_keyed_ones_set_to_the_epc():
     assert plan.index.tolist() == ['Thermal'] and plan.loc['Thermal', 'Target MW'] == 300 and g.loc['t1', 'MWSetPoint_Target'] == 300
     assert reports['shortfall'].empty
     # The Load row: seed 100 + 80 + 50, target 150 + 30 + 120 (m1 too), nothing unmet.
-    row = area.areas(None, reports, targets).set_index('Group').loc['Load']
+    row = hour_log.areas(None, reports, targets).set_index('Group').loc['Load']
     assert (row['Seed MW'], row['Target MW'], row['Unmet MW']) == (230.0, 300.0, 0.0), row
     assert 'load units (MP) set to EPC: 120.0 MW (1)' in row['Note'] and 'load units (MP) scaled with load: 45.0 MW (1)' in row['Note']
     # The pre-balance never moves them, and a make-up counts a motor's shortfall as load shortfall.
     t = dict(targets)
     t['Gen'] = g.assign(MWMax=500.0)
-    moved = area.prebalance_targets(t, loss_change=60.0)
+    moved = balance.prebalance_targets(t, loss_change=60.0)
     assert moved is not None and moved['Gen'].index.tolist() == ['t1']
     g2 = g.copy()
     g2['ExclusionReason'] = np.where(g2.index == 'm2', 'Scale diverged', '')
     final = {'Gen': case['Gen'].assign(MW=case['Gen']['MWSetPoint'], BusNum=range(1, 4)), 'Load': case['Load'].assign(NomkV=1.0)}
-    made = area.makeup_targets(final, {'Gen': g2, 'Load': l.assign(ExclusionReason='')}, swing_buses=[])
+    made = balance.makeup_targets(final, {'Gen': g2, 'Load': l.assign(ExclusionReason='')}, swing_buses=[])
     assert made is not None and made[0]['Gen'].empty and abs(made[1]['Load'] + 5.0) < 1e-9 and made[1]['Gen'] == 0.0, made     # Load 45 target, 50 now.
 
 def test_load_units_off_leaves_motors_as_unknown_generation():
     epc, case = motor_cases()
     with saved_settings():
-        area.LOAD_UNIT_TYPES = set()
+        case_tables.LOAD_UNIT_TYPES = set()
         targets, reports = area.build_targets(epc, case)
-        assert area.classify_gen_type(case['Gen']).tolist() == ['Unknown', 'Unknown', 'Thermal']
+        assert case_tables.classify_gen_type(case['Gen']).tolist() == ['Unknown', 'Unknown', 'Thermal']
     plan = reports['area_gen'].set_index('GenType')
     assert plan.loc['Unknown', 'Target MW'] == -150.0 and plan.loc['Thermal', 'Target MW'] == 300      # m1 -120 + m3 -30.
     assert targets['Gen'].loc[['m1', 'm2'], 'Method'].tolist() == ['Key', 'Seed'] and targets['Load'].loc['l1', 'SMW_Target'] == 150.0
@@ -232,9 +232,9 @@ def netted_cases():
 def test_netted_gens_come_off_the_area_load_and_out_of_the_generation():
     epc, case = netted_cases()
     with saved_settings():
-        area.NETTED_GEN_IDS = {'DG'}
+        area_load.NETTED_GEN_IDS = {'DG'}
         targets, reports = area.build_targets(epc, case, swing_buses=[11])      # A netted gen on the swing bus counts too.
-        row = area.areas(None, reports, targets).set_index(['AreaNumber', 'Group'])
+        row = hour_log.areas(None, reports, targets).set_index(['AreaNumber', 'Group'])
     # 1000 - 300 - 100 (d2 is Open): every load of area 1 at 60%, its Mvar and area 2 unchanged.
     l = targets['Load']
     assert np.allclose(l.loc[['l1', 'l2', 'l3'], 'SMW_Target'], [450.0, 150.0, 50.0]) and l['SMvar_Target'].tolist() == [75.0, 25.0, 5.0]
@@ -252,7 +252,7 @@ def test_a_netted_id_whose_key_is_in_the_pwb_stays_generation():
     epc, case = netted_cases()
     case['Gen'] = pd.concat([case['Gen'], epc['Gen'][epc['Gen']['ObjectID'] == 'd1']], ignore_index=True)
     with saved_settings():
-        area.NETTED_GEN_IDS = {'DG'}
+        area_load.NETTED_GEN_IDS = {'DG'}
         targets, reports = area.build_targets(epc, case)
     assert abs(targets['Load']['SMW_Target'].sum() - 950.0) < 1e-9         # Only d3's 100 MW.
     assert reports['area_gen'].set_index('GenType').loc['Solar', 'Target MW'] == 300 and 'd1' in targets['Gen'].index
@@ -260,7 +260,7 @@ def test_a_netted_id_whose_key_is_in_the_pwb_stays_generation():
 def test_netted_gens_outside_the_main_island_are_left_out():
     epc, case = netted_cases()
     with saved_settings():
-        area.NETTED_GEN_IDS = {'DG'}
+        area_load.NETTED_GEN_IDS = {'DG'}
         targets, reports = area.build_targets(epc, case, island_by_bus=pd.Series({1: 1, 11: 2}))
     assert abs(targets['Load']['SMW_Target'].sum() - 950.0) < 1e-9 and reports['islanded_epc'].to_dict() == {(1, 'Load'): -300.0}
 
@@ -269,7 +269,7 @@ def test_netted_gens_over_the_area_load_take_it_to_0_and_warn():
     epc['Gen'].loc[epc['Gen']['ObjectID'] == 'd1', 'MWSetPoint'] = 1100.0
     buf = io.StringIO()
     with saved_settings(), contextlib.redirect_stdout(buf):
-        area.NETTED_GEN_IDS = {'DG'}
+        area_load.NETTED_GEN_IDS = {'DG'}
         targets, reports = area.build_targets(epc, case)
     assert targets['Load'].loc[['l1', 'l2'], 'SMW_Target'].tolist() == [0.0, 0.0]
     assert reports['area_load'].set_index('AreaNumber').loc[1, 'Unmet MW'] == -200.0
@@ -286,7 +286,7 @@ def test_load_unit_is_decided_by_key_across_both_cases():
     epc, case = motor_cases()
     epc['Gen'].loc[epc['Gen']['ObjectID'] == 'm1', 'UnitTypeCode'] = 'HY'
     with saved_settings():
-        area.GEN_TYPES_FROM_PWB = False
+        case_tables.GEN_TYPES_FROM_PWB = False
         targets, reports = area.build_targets(epc, case)
     assert targets['Gen'].loc['m1', ['Method', 'MWSetPoint_Target']].tolist() == ['EPC 1:1', -120.0]
     assert reports['area_gen']['GenType'].tolist() == ['Thermal'] and 'Hydro' not in reports['area_gen']['GenType'].tolist()
@@ -294,7 +294,7 @@ def test_load_unit_is_decided_by_key_across_both_cases():
     epc, case = motor_cases()
     case['Gen'].loc[case['Gen']['ObjectID'] == 'm1', 'UnitTypeCode'] = 'HY'
     with saved_settings():
-        area.GEN_TYPES_FROM_PWB = False
+        case_tables.GEN_TYPES_FROM_PWB = False
         targets, reports = area.build_targets(epc, case)
     assert targets['Gen'].loc['m1', ['Method', 'MWSetPoint_Target']].tolist() == ['EPC 1:1', -120.0] and 'Hydro' not in reports['area_gen']['GenType'].tolist()
 
@@ -322,10 +322,10 @@ def test_dist_gen_cleanup_clears_every_load_still_carrying_it():
                   ('lx', 1, 'Open', 50.0, 0.0, 0.0, 0.0), ('lz', 1, 'Closed', 50.0, 0.0, 0.0, 0.0)]).assign(AGC=['YES', 'NO', 'YES', 'YES'])
     case.loc[2, ['DistStatus', 'DistMWInput', 'DistMvarInput']] = ['Open', 0.0, 0.0]
     case.loc[3, 'DistStatus'] = 'Open'
-    cleanup = area.dist_gen_cleanup(case)
+    cleanup = hour.dist_gen_cleanup(case)
     assert cleanup['ObjectID'].tolist() == ['lo', 'ln', 'lz'] and (cleanup['DistMWInput'] == 0).all() and (cleanup['DistStatus'] == 'Open').all()
-    assert area.dist_gen_removed(cleanup) == 5.0
-    assert area.dist_gen_removed(area.dist_gen_cleanup(case.iloc[2:3])) == 0.0  # Nothing to clear.
+    assert hour.dist_gen_removed(cleanup) == 5.0
+    assert hour.dist_gen_removed(hour.dist_gen_cleanup(case.iloc[2:3])) == 0.0  # Nothing to clear.
 
 def test_unconverted_loads_warn_once_with_count_and_mw():
     case = loads([('a', 1, 'Closed', 50.0, 7.0, 0.0, 0.0), ('b', 1, 'Closed', 50.0, 0.0, 0.0, 0.0), ('c', 1, 'Open', 50.0, 9.0, 0.0, 0.0)])
@@ -333,7 +333,7 @@ def test_unconverted_loads_warn_once_with_count_and_mw():
     case.loc[2, ['DistStatus', 'DistMWInput', 'DistMvarInput']] = ['Open', 0.0, 0.0]
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        n = area.warn_unconverted_loads(case)
+        n = hour.warn_unconverted_loads(case)
     lines = out.getvalue().splitlines()
     assert n == 1 and len(lines) == 1 and lines[0].startswith('WARNING: Prepared.pwb has 1 Closed loads')
     assert '7 MW of I+Z' in lines[0] and 'Rerun step 01' in lines[0]
@@ -343,7 +343,7 @@ def test_converted_loads_and_open_dist_gen_print_no_unconverted_warning():
     case.loc[0, ['DistStatus', 'DistMWInput', 'DistMvarInput']] = ['Open', 0.0, 0.0]
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        n = area.warn_unconverted_loads(case)                 # b is Open with dist gen: it injects nothing.
+        n = hour.warn_unconverted_loads(case)                 # b is Open with dist gen: it injects nothing.
     assert n == 0 and out.getvalue() == ''
 
 def test_area_targets_through_the_engine():
@@ -371,7 +371,7 @@ def test_thermal_scaling_up_brings_biggest_units_on_first():
     # Nothing to scale (g1 online at 0 MW): the dispatch rules. Target 250 MW with 100 MW online, so the biggest (g2) comes on.
     case = thermal_case()
     case.loc[case['ObjectID'] == 'g1', 'MWSetPoint'] = 0.0
-    df, report = area.gen_targets(gens([('e1', 1, '9', 'Closed', 'CC', 250.0, 300.0, 0.0)]), case)
+    df, report = area_gen.gen_targets(gens([('e1', 1, '9', 'Closed', 'CC', 250.0, 300.0, 0.0)]), case)
     assert df['Status_Target'].to_dict() == {'g1': 'Closed', 'g2': 'Closed', 'sc': 'Closed'}
     r = report.set_index(['AreaNumber', 'GenType'])
     assert cell(r, (1, 'Thermal'), ['Committed', 'Decommitted', 'Unmet MW', 'Method']).tolist() == [1, 0, 0, 'Capacity']
@@ -380,7 +380,7 @@ def test_key_basis_scales_the_whole_group():
     # g3 is in the EPC (online, 150 MW) and e1 isn't in the PWB (100 MW): target 250. g3 starts from its EPC 150 MW and
     # status, g1 from its seed 50 MW; both scale by 250 / 200.
     epc = gens([('g3', 1, '3', 'Closed', 'GT', 150.0, 200.0, 0.0), ('e1', 1, '9', 'Closed', 'CC', 100.0, 300.0, 0.0)])
-    df, report = area.gen_targets(epc, thermal_case())
+    df, report = area_gen.gen_targets(epc, thermal_case())
     assert df['Status_Target'].to_dict() == {'g1': 'Closed', 'g3': 'Closed', 'sc': 'Closed'}
     assert df['MWSetPoint_Target'].to_dict() == {'g1': 62.5, 'g3': 187.5, 'sc': 0.0}
     assert df['Method'].to_dict() == {'g1': 'Seed', 'g3': 'Key', 'sc': 'Seed'}
@@ -391,14 +391,14 @@ def test_group_with_no_key_scales_from_seed():
     # Decided by Fable 2026-11-15: no unit's key is in the EPC, so the seed dispatch (60 / 40) is scaled to the 50 MW target.
     case = gens([('g1', 1, '1', 'Closed', 'GT', 60.0, 100.0, 0.0), ('g2', 1, '2', 'Closed', 'GT', 40.0, 100.0, 0.0),
                  ('g3', 1, '3', 'Open', 'GT', 0.0, 500.0, 0.0)])
-    df, report = area.gen_targets(gens([('e1', 1, '9', 'Closed', 'GT', 50.0, 300.0, 0.0)]), case)
+    df, report = area_gen.gen_targets(gens([('e1', 1, '9', 'Closed', 'GT', 50.0, 300.0, 0.0)]), case)
     assert df['MWSetPoint_Target'].to_dict() == {'g1': 30.0, 'g2': 20.0} and (df['Status_Target'] == 'Closed').all()
     assert report['Method'].tolist() == ['Scaled']
 
 def test_key_basis_at_mwmax_commits_more_units():
     # Target 400 from a basis of 200: g1 and g3 reach MWMax (100 + 200); the last 100 MW brings on the biggest offline unit.
     epc = gens([('g3', 1, '3', 'Closed', 'GT', 150.0, 200.0, 0.0), ('e1', 1, '9', 'Closed', 'CC', 250.0, 300.0, 0.0)])
-    df, report = area.gen_targets(epc, thermal_case())
+    df, report = area_gen.gen_targets(epc, thermal_case())
     assert df['MWSetPoint_Target'].to_dict() == {'g1': 100.0, 'g2': 100.0, 'g3': 200.0, 'sc': 0.0}
     assert df.loc['g2', 'Status_Target'] == 'Closed' and report['Unmet MW'].abs().max() < 1e-9
 
@@ -406,19 +406,19 @@ def test_key_basis_matched_unit_offline_in_epc():
     # g1 is Open in the EPC: with commit it goes offline, and g2 (seed) carries the target.
     case = gens([('g1', 1, '1', 'Closed', 'GT', 50.0, 100.0, 0.0), ('g2', 1, '2', 'Closed', 'GT', 50.0, 100.0, 0.0)])
     epc = gens([('g1', 1, '1', 'Open', 'GT', 0.0, 100.0, 0.0), ('e1', 1, '9', 'Closed', 'GT', 80.0, 100.0, 0.0)])
-    df, _ = area.gen_targets(epc, case)
+    df, _ = area_gen.gen_targets(epc, case)
     assert df['Status_Target'].to_dict() == {'g1': 'Open', 'g2': 'Closed'} and df['MWSetPoint_Target'].tolist() == [0.0, 80.0]
 
 def test_thermal_scaling_down_takes_smallest_units_off_first():
     case = gens([('g1', 1, '1', 'Closed', 'GT', 100.0, 100.0, 0.0), ('g2', 1, '2', 'Closed', 'ST', 200.0, 200.0, 0.0),
                  ('g3', 1, '3', 'Closed', 'CC', 300.0, 300.0, 0.0)])
     epc = gens([('e1', 1, '9', 'Closed', 'GT', 200.0, 300.0, 0.0)])
-    df, _ = area.gen_targets(epc, case.assign(MWSetPoint=0.0))      # Online at 0 MW: nothing to scale, dispatch rules.
+    df, _ = area_gen.gen_targets(epc, case.assign(MWSetPoint=0.0))      # Online at 0 MW: nothing to scale, dispatch rules.
     assert df['Status_Target'].to_dict() == {'g1': 'Open', 'g2': 'Open', 'g3': 'Closed'}
     assert df['MWSetPoint_Target'].to_dict() == {'g1': 0.0, 'g2': 0.0, 'g3': 200.0}
     # With a key in the EPC (g1 at 100 MW), the group scales from its basis instead: all stay on, by 280 / 600.
     epc = gens([('g1', 1, '1', 'Closed', 'GT', 100.0, 100.0, 0.0), ('e1', 1, '9', 'Closed', 'GT', 180.0, 300.0, 0.0)])
-    df, _ = area.gen_targets(epc, case)
+    df, _ = area_gen.gen_targets(epc, case)
     assert (df['Status_Target'] == 'Closed').all()
     assert df['MWSetPoint_Target'].round(6).to_dict() == {k: round(v * 280 / 600, 6) for k, v in {'g1': 100, 'g2': 200, 'g3': 300}.items()}
 
@@ -426,8 +426,8 @@ def test_commitment_off_keeps_seed_statuses():
     case = gens([('g1', 1, '1', 'Closed', 'GT', 50.0, 100.0, 0.0), ('g2', 1, '2', 'Open', 'GT', 0.0, 400.0, 0.0)])
     epc = gens([('e1', 1, '9', 'Closed', 'GT', 150.0, 300.0, 0.0)])
     with saved_settings():
-        area.COMMIT = False
-        df, report = area.gen_targets(epc, case)
+        area_gen.COMMIT = False
+        df, report = area_gen.gen_targets(epc, case)
     assert df['Status_Target'].to_dict() == {'g1': 'Closed'} and df['MWSetPoint_Target'].tolist() == [100.0]
     assert report['Unmet MW'].tolist() == [50.0]
 
@@ -438,7 +438,7 @@ def test_commitment_headroom_and_capacity_types():
                  ('s1', 1, '7', 'Closed', 'PV', 3.0, 50.0, 0.0), ('s2', 1, '8', 'Open', 'PV', 0.0, 50.0, 0.0)])
     epc = gens([('e1', 1, '1', 'Closed', 'GT', 280.0, 300.0, 0.0), ('e2', 1, '2', 'Closed', 'WT', 10.0, 100.0, 0.0),
                 ('e3', 1, '3', 'Closed', 'HY', 40.0, 100.0, 0.0)])
-    df, _ = area.gen_targets(epc, case)
+    df, _ = area_gen.gen_targets(epc, case)
     st = df['Status_Target'].to_dict()
     assert st['t1'] == 'Closed' and st['t2'] == 'Closed'   # 280 MW is over 0.9 of the 300 MW unit: both stay on.
     assert st['w1'] == 'Closed' and st['w2'] == 'Closed'   # Wind: all units on, even for 10 MW.
@@ -448,11 +448,11 @@ def test_commitment_headroom_and_capacity_types():
     assert df.loc['s1', 'MWSetPoint_Target'] == 0
     # Storage target 0: offline, like Wind and Solar. Left out of off_at_zero_types: seed statuses, at 0 MW.
     case = gens([('b1', 1, '1', 'Closed', 'BA', 5.0, 50.0, -50.0), ('b2', 1, '2', 'Open', 'BA', 0.0, 50.0, -50.0)])
-    df, _ = area.gen_targets(gens([]), case)
+    df, _ = area_gen.gen_targets(gens([]), case)
     assert df['Status_Target'].to_dict() == {'b1': 'Open'} and df['MWSetPoint_Target'].tolist() == [0.0]
     with saved_settings():
-        area.OFF_AT_ZERO_TYPES = {'Wind', 'Solar'}
-        df, _ = area.gen_targets(gens([]), case)
+        area_gen.OFF_AT_ZERO_TYPES = {'Wind', 'Solar'}
+        df, _ = area_gen.gen_targets(gens([]), case)
     assert df['Status_Target'].to_dict() == {'b1': 'Closed'} and df['MWSetPoint_Target'].tolist() == [0.0]
 
 def test_capacity_types_ignore_unit_epc_values_and_run_flat():
@@ -464,16 +464,16 @@ def test_capacity_types_ignore_unit_epc_values_and_run_flat():
                 ('w3', 1, '3', 'Open', 'WT', 0.0, 100.0, 0.0),
                 ('b1', 1, '4', 'Closed', 'BA', -50.0, 50.0, -50.0), ('b2', 1, '5', 'Closed', 'BA', 10.0, 50.0, -150.0)])
     with saved_settings():
-        area.MAKEUP = False
-        df, report = area.gen_targets(epc, case)
+        area_gen.MAKEUP = False
+        df, report = area_gen.gen_targets(epc, case)
     assert (df['Status_Target'] == 'Closed').all()
     assert df.loc[['w1', 'w2', 'w3'], 'MWSetPoint_Target'].tolist() == [25.0, 50.0, 25.0]      # 100 MW: 25% of each.
     assert df.loc[['b1', 'b2'], 'MWSetPoint_Target'].tolist() == [-10.0, -30.0]                # Charging 40 MW: by |MWMin|.
     assert set(report.loc[report['GenType'].isin(['Wind', 'Battery Storage']), 'Method']) == {'Capacity'}
     # Not a capacity type: the same wind units match key by key instead, and w3 stays Open as in the EPC.
     with saved_settings():
-        area.MAKEUP, area.CAPACITY_TYPES = False, {'Battery Storage'}
-        df, _ = area.gen_targets(epc, case)
+        area_gen.MAKEUP, area_gen.CAPACITY_TYPES = False, {'Battery Storage'}
+        df, _ = area_gen.gen_targets(epc, case)
     assert df.loc[['w1', 'w2'], 'MWSetPoint_Target'].tolist() == [80.0, 20.0] and 'w3' not in df.index
 
 def test_match_types_take_epc_values_key_by_key_and_fill_from_seed():
@@ -483,13 +483,13 @@ def test_match_types_take_epc_values_key_by_key_and_fill_from_seed():
                  ('t3', 1, '3', 'Closed', 'GT', 60.0, 300.0, 0.0)])
     epc = gens([('t1', 1, '1', 'Closed', 'GT', 150.0, 300.0, 0.0), ('t2', 1, '2', 'Open', 'GT', 80.0, 300.0, 0.0),
                 ('e9', 1, '9', 'Closed', 'GT', 90.0, 300.0, 0.0)])
-    df, _ = area.gen_targets(epc, case)
+    df, _ = area_gen.gen_targets(epc, case)
     assert df['Status_Target'].to_dict() == {'t1': 'Closed', 't2': 'Open', 't3': 'Closed'}
     assert df['MWSetPoint_Target'].round(9).to_dict() == {'t1': round(150 * 240 / 210, 9), 't2': 0.0, 't3': round(60 * 240 / 210, 9)}
     # Every key matched: each unit gets exactly its EPC value.
     epc = gens([('t1', 1, '1', 'Closed', 'GT', 150.0, 300.0, 0.0), ('t2', 1, '2', 'Open', 'GT', 80.0, 300.0, 0.0),
                 ('t3', 1, '3', 'Closed', 'GT', 20.0, 300.0, 0.0)])
-    df, _ = area.gen_targets(epc, case)
+    df, _ = area_gen.gen_targets(epc, case)
     assert df['MWSetPoint_Target'].to_dict() == {'t1': 150.0, 't2': 0.0, 't3': 20.0}
 
 def test_capacity_share_leaves_out_units_outside_the_main_island():
@@ -503,7 +503,7 @@ def test_capacity_share_leaves_out_units_outside_the_main_island():
     g = targets['Gen']
     assert g.loc[['w1', 'w2'], 'MWSetPoint_Target'].tolist() == [50.0, 100.0]
     assert g.loc['w3', 'MWSetPoint_Target'] == 0 and g.loc['w3', 'Status_Target'] == 'Open'
-    assert scale.is_island_reason(g.loc[['w3'], 'ExclusionReason']).all()
+    assert g.loc[['w3'], 'Islanded'].all()
 
 def test_nonconforming_loads_are_left_alone():
     # l2 / e2 are non-conforming (AGC NO): kept at seed value, out of both area totals, out of balancing.
@@ -513,10 +513,10 @@ def test_nonconforming_loads_are_left_alone():
     assert targets['Load'].index.tolist() == ['l1'] and targets['Load'].loc['l1', 'SMW_Target'] == 150
     r = reports['area_load'].iloc[0]
     assert (r['Target MW'], r['Left As Is MW']) == (150, 500)
-    bal = area.balance_targets({'Gen': gens([('g1', 1, '1', 'Closed', 'GT', 100.0, 300.0, 0.0)]), 'Load': case}, 50.0, [])
+    bal = balance.balance_targets({'Gen': gens([('g1', 1, '1', 'Closed', 'GT', 100.0, 300.0, 0.0)]), 'Load': case}, 50.0, [])
     assert bal['Load'].empty                                                     # Balancing never moves load.
     with saved_settings():
-        area.SCALE_NONCONFORMING = True
+        area_load.SCALE_NONCONFORMING = True
         targets, reports = area.build_targets({'Load': epc, 'Gen': gens([])}, {'Load': case, 'Gen': gens([])})
         assert targets['Load']['SMW_Target'].sum() == 1050 and reports['nonconforming'] == set() and not targets['Load']['Nonconforming'].any()
 
@@ -545,35 +545,35 @@ def test_blank_epc_codes_stop_the_run_before_scaling():
     case = gens([('w1', 1, '1', 'Closed', 'WT', 40.0, 50.0, 0.0), ('t1', 1, '2', 'Closed', 'GT', 80.0, 100.0, 0.0), ('h1', 1, '3', 'Closed', 'HY', 80.0, 100.0, 0.0)])
     epc = case.assign(UnitTypeCode='', ObjectID=['a', 'b', 'c'])
     try:
-        area.gen_targets(epc, case)
+        area_gen.gen_targets(epc, case)
         assert False
     except ValueError as e:
         assert '200 MW' in str(e) and 'unit_gentype' in str(e) and 'fuel_gentype' in str(e)
     # 40% of the MW has no type: under the limit.
     epc = epc.assign(UnitTypeCode=['', 'GT', 'HY'], MWSetPoint=[80.0, 60.0, 60.0])
-    df, _ = area.gen_targets(epc, case)
+    df, _ = area_gen.gen_targets(epc, case)
     assert len(df) == 3
     with saved_settings():
-        area.MAX_UNKNOWN_SHARE = 1.0   # Off.
-        area.gen_targets(epc.assign(UnitTypeCode=''), case)
+        area_gen.MAX_UNKNOWN_SHARE = 1.0   # Off.
+        area_gen.gen_targets(epc.assign(UnitTypeCode=''), case)
 
 def test_target_zero_takes_every_committed_unit_offline():
     rng = np.random.default_rng(0)
     for _ in range(300):
         caps = np.round(rng.uniform(1, 900, rng.integers(2, 12)), rng.integers(0, 3))
         rows = gens([(f'g{i}', 1, str(i), 'Closed', 'GT', 1.0, c, 0.0) for i, c in enumerate(caps)])
-        assert not area.commit(rows, 0.0, 'Thermal', set()).any(), caps.tolist()
+        assert not area_gen.commit(rows, 0.0, 'Thermal', set()).any(), caps.tolist()
     case = gens([('t1', 1, '1', 'Closed', 'GT', 10.0, 431.58, 0.0), ('t2', 1, '2', 'Closed', 'ST', 10.0, 556.86, 0.0), ('t3', 1, '3', 'Closed', 'CC', 10.0, 99.99, 0.0)])
-    df, _ = area.gen_targets(gens([]), case)
+    df, _ = area_gen.gen_targets(gens([]), case)
     assert (df['Status_Target'] == 'Open').all()
     # A unit with no capacity is left alone.
     rows = gens([('b1', 1, '1', 'Closed', 'BA', 5.0, 50.0, -50.0), ('c1', 1, '2', 'Closed', 'SC', 0.0, 0.0, 0.0)])
-    assert area.commit(rows, 0.0, 'Thermal', set()).tolist() == [False, True]
+    assert area_gen.commit(rows, 0.0, 'Thermal', set()).tolist() == [False, True]
 
 def test_decommit_skips_a_unit_which_cannot_go_and_tries_the_next():
     # Need 520 MW. A (500) is first in line (offline in the EPC) but removing it leaves 100. B (50) can go; C can't.
     rows = gens([('A', 1, '1', 'Closed', 'GT', 1.0, 500.0, 0.0), ('B', 1, '2', 'Closed', 'GT', 1.0, 50.0, 0.0), ('C', 1, '3', 'Closed', 'GT', 1.0, 50.0, 0.0)])
-    assert area.commit(rows, 468.0, 'Thermal', {'B', 'C'}).tolist() == [True, False, True]
+    assert area_gen.commit(rows, 468.0, 'Thermal', {'B', 'C'}).tolist() == [True, False, True]
 
 def test_epc_units_on_islanded_seed_buses_are_left_out_of_the_targets():
     # (a) EPC hydro e2 and EPC load e2 on bus 2 (island 2) are out of Target MW and the Note says so; (c) bus 4 has a blank
@@ -587,21 +587,21 @@ def test_epc_units_on_islanded_seed_buses_are_left_out_of_the_targets():
     epc_load = loads([('l1', 1, 'Closed', 120.0, 0.0, 0.0, 10.0), ('e2', 1, 'Closed', 50.0, 0.0, 0.0, 5.0),
                       ('X1', 1, 'Closed', -30.0, 0.0, 0.0, 0.0), ('nc', 1, 'Closed', 7.0, 0.0, 0.0, 0.0)]).assign(BusNum=[1, 2, 77, 2])
     epc_load.loc[3, 'AGC'] = 'NO'
-    islands = pd.Series([1.0, 2.0, np.nan], index=[1, 2, 4])
+    island_by_bus = pd.Series([1.0, 2.0, np.nan], index=[1, 2, 4])
     with saved_settings():
-        area.SCALE_NONCONFORMING = False
-        targets, reports = area.build_targets({'Gen': epc_gen, 'Load': epc_load}, {'Gen': case_gen, 'Load': case_load}, island_by_bus=islands)
+        area_load.SCALE_NONCONFORMING = False
+        targets, reports = area.build_targets({'Gen': epc_gen, 'Load': epc_load}, {'Gen': case_gen, 'Load': case_load}, island_by_bus=island_by_bus)
     g = reports['area_gen'].set_index('GenType')
     assert g.loc['Hydro', 'Target MW'] == 150.0                                  # e2 (40) and e3 (30, blank island) are out.
     assert reports['area_load'].set_index('AreaNumber').loc[1, 'Target MW'] == 90.0     # 120 - 30 netted; e2 (50) out; nc not counted.
     assert reports['islanded_epc'].to_dict() == {(1, 'Hydro'): 70.0, (1, 'Load'): 50.0}
-    out = area.areas(None, reports, targets).set_index('Group')
+    out = hour_log.areas(None, reports, targets).set_index('Group')
     assert 'EPC outside main island, left out: 70.0 MW' in cell(out, 'Hydro', 'Note')
     assert 'EPC outside main island, left out: 50.0 MW' in cell(out, 'Load', 'Note')
     # (d) Without islands nothing is left out.
     targets, reports = area.build_targets({'Gen': epc_gen, 'Load': epc_load}, {'Gen': case_gen, 'Load': case_load})
     assert reports['islanded_epc'].empty and reports['area_gen'].set_index('GenType').loc['Hydro', 'Target MW'] == 220.0
-    assert scale.epc_off_island(epc_load, None).sum() == 0
+    assert islands.epc_off_island(epc_load, None).sum() == 0
 
 def test_islanded_units_take_no_share_of_the_area_targets():
     # Two hydro units at 100 MW, h2 in island 2. The EPC's 150 MW all goes to h1; h2 stays at 100, excluded.
@@ -611,8 +611,8 @@ def test_islanded_units_take_no_share_of_the_area_targets():
     epc_gen = gens([('e1', 1, '1', 'Closed', 'HY', 150.0, 200.0, 0.0)])
     case_load = loads([('l1', 1, 'Closed', 100.0, 0.0, 0.0, 10.0), ('l2', 1, 'Closed', 50.0, 0.0, 0.0, 5.0)]).assign(BusNum=[1, 3])
     epc_load = loads([('e1', 1, 'Closed', 300.0, 0.0, 0.0, 30.0)])
-    islands = pd.Series([1.0, 2.0, 2.0], index=[1, 2, 3])
-    targets, reports = area.build_targets({'Gen': epc_gen, 'Load': epc_load}, {'Gen': case_gen, 'Load': case_load}, island_by_bus=islands)
+    island_by_bus = pd.Series([1.0, 2.0, 2.0], index=[1, 2, 3])
+    targets, reports = area.build_targets({'Gen': epc_gen, 'Load': epc_load}, {'Gen': case_gen, 'Load': case_load}, island_by_bus=island_by_bus)
     g, l = targets['Gen'], targets['Load']
     assert g.loc['h1', 'MWSetPoint_Target'] == 150.0 and g.loc['h2', 'MWSetPoint_Target'] == 0.0 and g.loc['h2', 'Status_Target'] == 'Open'
     assert g.loc['h2', 'ExclusionReason'] == 'Island 2, not the main island' and g.loc['h1', 'ExclusionReason'] == ''
@@ -637,18 +637,18 @@ def test_plan_makeup_commitment_leaves_offline_solar_and_wind_off():
     assert g.loc[['t1', 't2'], 'MWSetPoint_Target'].tolist() == [200.0, 30.0]
     g['MWSetPoint'] = g['MWSetPoint_Target']                                      # As if scaling reached every target.
     final = case.set_index('ObjectID').loc[g.index].assign(Status=g['Status_Target'], MWSetPoint=g['MWSetPoint_Target']).reset_index()
-    out = area.areas({'Gen': final, 'Load': loads([]).assign(NomkV=1.0)}, reports, targets).set_index('Group')
+    out = hour_log.areas({'Gen': final, 'Load': loads([]).assign(NomkV=1.0)}, reports, targets).set_index('Group')
     assert out.loc['Thermal', 'Unmet MW'] == 70.0 and out.loc['Solar', 'Unmet MW'] == 0.0 and out.loc['Wind', 'Unmet MW'] == 0.0
     assert not out['Note'].str.contains('unexplained').any(), out['Note']
 
 def test_hydro_is_a_match_type_off_at_zero_and_committed_by_plan_makeup():
     # Hydro target 0: its seed-online unit goes offline (match types commit like Thermal), not kept on at 0 MW.
     case = gens([('h1', 1, '1', 'Closed', 'HY', 20.0, 100.0, 0.0), ('t1', 1, '2', 'Closed', 'GT', 100.0, 200.0, 0.0)])
-    df, _ = area.gen_targets(gens([('eT', 1, '9', 'Closed', 'GT', 100.0, 200.0, 0.0)]), case)
+    df, _ = area_gen.gen_targets(gens([('eT', 1, '9', 'Closed', 'GT', 100.0, 200.0, 0.0)]), case)
     assert df.loc['h1', 'Status_Target'] == 'Open' and df.loc['h1', 'MWSetPoint_Target'] == 0
     # Thermal 300 MW short of capacity (t1 MWMax 200): the plan make-up re-dispatches Hydro, bringing offline h2 online.
     case = gens([('t1', 1, '1', 'Closed', 'GT', 150.0, 200.0, 0.0), ('h2', 1, '2', 'Open', 'HY', 0.0, 300.0, 0.0)])
-    df, report = area.gen_targets(gens([('eT', 1, '9', 'Closed', 'GT', 300.0, 400.0, 0.0)]), case)
+    df, report = area_gen.gen_targets(gens([('eT', 1, '9', 'Closed', 'GT', 300.0, 400.0, 0.0)]), case)
     assert df.loc['h2', 'Status_Target'] == 'Closed' and df.loc['h2', 'MWSetPoint_Target'] == 100.0
     assert report.set_index('GenType').loc['Hydro', 'Make-up MW'] == 100.0
 
@@ -678,8 +678,8 @@ def nonc_hour(case_rows, epc_rows, flags=('YES', 'YES'), epc_flags=('YES', 'YES'
     targets, reports = area.build_targets({'Load': epc, 'Gen': gen}, {'Load': case, 'Gen': gen})
     with contextlib.redirect_stdout(io.StringIO()):
         scale.iterate_to_gen_load_targets(sa, targets)
-        mk_runs = area.makeup(sa, targets, nonconforming=reports['nonconforming'])
-        sheet = area.areas(area.read_case(sa), reports, targets, mk_runs)
+        mk_runs = balance.makeup(sa, targets, nonconforming=reports['nonconforming'])
+        sheet = hour_log.areas(case_tables.read_case(sa), reports, targets, mk_runs)
     return sa, targets, reports, sheet, [r.moved for r in mk_runs]
 
 def test_load_flagged_only_in_the_epc_is_non_conforming_and_out_of_the_ledger():
@@ -696,7 +696,7 @@ def test_load_flagged_only_in_the_epc_is_non_conforming_and_out_of_the_ledger():
 def test_an_area_with_only_nonconforming_loads_gets_a_load_row_for_the_note():
     case = loads([('k', 2, 'Closed', 40.0, 0.0, 0.0, 0.0)]).assign(AGC='NO')
     targets, reports = area.build_targets({'Load': loads([]), 'Gen': gens([])}, {'Load': case, 'Gen': gens([])})
-    out = area.areas(None, reports, targets)
+    out = hour_log.areas(None, reports, targets)
     assert out['Group'].tolist() == ['Load'] and out['AreaNumber'].tolist() == [2]
     assert out['Note'].iloc[0] == 'non-conforming left as is: 40.0 MW'
     assert len(targets['Load']) == 0
@@ -713,8 +713,8 @@ def test_nonconforming_load_held_for_voltage_keeps_the_ledger_and_the_makeup_off
     assert (row['Target MW'], row['Not Reached MW'], row['Make-up MW'], row['Final MW']) == (120.0, 0.0, 0.0, 120.0)
     assert not sheet['Note'].str.contains('unexplained').any()
     # The make-up's own shortfall list leaves it out directly, too.
-    final = area.read_case(sa)
-    assert area.makeup_targets(final, targets, swing_buses=[], nonconforming=reports['nonconforming']) is None
+    final = case_tables.read_case(sa)
+    assert balance.makeup_targets(final, targets, swing_buses=[], nonconforming=reports['nonconforming']) is None
 
 def test_makeup_leaves_non_conforming_loads_alone_unless_scale_nonconforming():
     # l1 (bus 3) is held 80 MW short. l2 is conforming; ss (flagged in the EPC only) has headroom: it must not take a share.
@@ -729,7 +729,7 @@ def test_makeup_leaves_non_conforming_loads_alone_unless_scale_nonconforming():
     assert not sheet['Note'].str.contains('unexplained').any(), sheet['Note']
     # With scale_nonconforming they are ordinary loads again: ss takes a share of the make-up too.
     with saved_settings():
-        area.SCALE_NONCONFORMING = True
+        area_load.SCALE_NONCONFORMING = True
         sa, targets, reports, sheet, mk = nonc_hour(rows, epc_rows, flags=('YES', 'YES'), epc_flags=('YES', 'NO'), low=(3,))
     assert reports['nonconforming'] == set() and sorted(mk[0]['Load'].index) == ['l2', 'ss']
     assert not sheet['Note'].str.contains('unexplained').any(), sheet['Note']
@@ -781,7 +781,7 @@ def test_prebalance_moves_by_the_one_to_one_loads_change():
     epc = loads([('l1', 1, 'Closed', 200.0, 0.0, 0.0, 0.0), ('ss', 1, 'Closed', 150.0, 0.0, 0.0, 0.0)]).assign(AGC=['YES', 'NO'], DistMWInput=0.0)
     gen = gens([('g1', 1, '1', 'Closed', 'GT', 300.0, 1000.0, 0.0)])
     targets, _ = area.build_targets({'Load': epc, 'Gen': gen}, {'Load': case, 'Gen': gen})
-    moved = area.prebalance_targets(targets)
+    moved = balance.prebalance_targets(targets)
     assert moved is not None and targets['Gen'].loc['g1', 'MWSetPoint_Target'] == 400.0
     assert targets['Load'].loc['ss', 'SMW_Target'] == 150.0 and targets['Load'].loc['l1', 'SMW_Target'] == 200.0
 
@@ -815,13 +815,13 @@ def test_keyed_epc_gens_take_the_pwbs_unit_and_fuel_types():
     case = gens([('g1', 1, '1', 'Closed', 'WT', 50.0, 100.0, 0.0), ('t1', 1, '2', 'Closed', 'GT', 100.0, 500.0, 0.0)])
     epc = gens([('g1', 1, '1', 'Closed', 'GT', 80.0, 100.0, 0.0), ('e2', 1, '3', 'Closed', 'ST', 200.0, 300.0, 0.0),
                 ('t1', 1, '2', 'Closed', 'GT', 100.0, 500.0, 0.0)]).assign(FuelTypeCode=['NG', 'BIT', 'NG'])
-    out = area.pwb_gen_types(epc, case)
+    out = case_tables.pwb_gen_types(epc, case)
     assert out['UnitTypeCode'].tolist() == ['WT', 'ST', 'GT'] and out['FuelTypeCode'].tolist() == ['', 'BIT', '']
     _, reports = area.build_targets({'Load': loads([]), 'Gen': epc}, {'Load': loads([]), 'Gen': case})
     r = reports['area_gen'].set_index('GenType')['Target MW']
     assert r['Wind'] == 80 and r['Thermal'] == 300
     with saved_settings():
-        area.GEN_TYPES_FROM_PWB = False
+        case_tables.GEN_TYPES_FROM_PWB = False
         _, reports = area.build_targets({'Load': loads([]), 'Gen': epc}, {'Load': loads([]), 'Gen': case})
     r = reports['area_gen'].set_index('GenType')['Target MW']
     assert 'Wind' not in r or r['Wind'] == 0
@@ -846,7 +846,7 @@ def test_load_targets_warns_when_an_area_is_scaled_up_steeply():
         epc = loads([(k, a, 'Closed', mw, 0.0, 0.0, 0.0) for (k, a), mw in zip([('x1', 1), ('x2', 2), ('x3', 3), ('x4', 4)], epc_mw)])
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            df, _ = area.load_targets(epc, case)
+            df, _ = area_load.load_targets(epc, case)
         return out.getvalue(), df
     # Area 1: 0.5 -> 500 MW (1000x, +499.5): warns. Area 2: 100 -> 300 (3x): fine. Area 3: 1 -> 8 (8x, rise 7 MW): fine.
     text, df = run([500.0, 300.0, 8.0, 100.0])

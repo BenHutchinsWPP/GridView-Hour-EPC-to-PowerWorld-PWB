@@ -29,5 +29,5 @@ SimAuto license. Some of what goes wrong is PowerWorld-in-the-middle trouble, no
 - A decision on where the giant swing / losses go when no stepping is done.
 - A way back to PWB, if PWB stays the deliverable.
 
-The target maths in `Scripts/area.py` is plain pandas over load and gen tables, so it should move across with only
+The target maths in `Scripts/area.py`, `area_load.py` and `area_gen.py` is plain pandas over load and gen tables, so it should move across with only
 the field names changed.

@@ -1,5 +1,5 @@
 """
-Step 02: scale the prepared case's gens & loads to their targets (from Scripts/area.py or Scripts/topo.py, by mode).
+Step 02: scale the prepared case's gens & loads to their targets (from Scripts/area.py or Scripts/topology.py, by mode).
 
 Gens and loads are handled by the same code. Their working tables ("targets") are indexed by ObjectID and hold:
     <field>          current value in the case
@@ -9,15 +9,16 @@ Gens and loads are handled by the same code. Their working tables ("targets") ar
     Progress         how far the row has been scaled from start to target, in 1/RESOLUTION units
     HeldReason       '' while the row is scaled. Otherwise, why it is held back for now (it is retried later).
     ExclusionReason  '' while the row is scaled or held. Otherwise, why it was excluded for good.
+    Islanded         Main targets only: True for a row outside the main island (excluded, targeted Open).
 """
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 import multiprocessing as mp
 import numpy as np
 import pandas as pd
-from . import pw, prep
+from . import prep, pw
 
 # Called after each scaling step with (SimAuto, targets, progress): returns a cap on the next step's size, or None.
 AfterStep = Callable[[pw.SimAutoApi, dict[str, pd.DataFrame], int], int | None]
@@ -169,103 +170,6 @@ def voltage_ok(df: pd.DataFrame, vpu_by_bus: pd.Series) -> pd.Series:
 
 def bus_vpu(SimAuto: pw.SimAutoApi) -> pd.Series:
     return pw.get_df(SimAuto, 'Bus', ['Number', 'Vpu']).set_index('Number')['Vpu']
-
-MAIN_ISLAND = 1     # Bus IslandNumber of the main island. Any other (or blank) is a separate island.
-
-def bus_islands(SimAuto: pw.SimAutoApi) -> pd.Series:
-    """IslandNumber of each bus (NaN where blank), by bus number."""
-    return pw.get_df(SimAuto, 'Bus', ['Number', 'IslandNumber']).set_index('Number')['IslandNumber']
-
-def seed_islands(SimAuto: pw.SimAutoApi, swing_buses: Collection[int]) -> pd.Series | None:
-    """
-    With the seed PWB open: solves it, and returns bus_islands(), or None (islands not checked, with a warning) if the
-    case doesn't solve or no swing bus is in island MAIN_ISLAND (the numbering isn't what this code expects). A live
-    second island has a slack bus of its own: one swing bus in the main island is enough.
-    """
-    if not pw.solve(SimAuto):
-        print('WARNING: the seed does not solve; islands are not checked.')
-        return None
-    islands = bus_islands(SimAuto)
-    on_swing = islands.reindex(list(swing_buses))
-    if len(on_swing) and not (on_swing == MAIN_ISLAND).any():
-        print(f'WARNING: the swing bus is in island {on_swing.tolist()}, not {MAIN_ISLAND}; islands are not checked.')
-        return None
-    return islands
-
-def island_reason(df: pd.DataFrame, island_by_bus: pd.Series | None) -> pd.Series:
-    """
-    Per row: '' if its bus is in the main island (or islands weren't checked), else why it is left out:
-    'Island 3, not the main island', or 'No island' (blank IslandNumber, or a bus not found).
-    """
-    if island_by_bus is None or not len(df):
-        return pd.Series('', index=df.index, dtype=object)
-    island = df['BusNum'].map(island_by_bus)
-    reason = island.map(lambda i: 'No island' if pd.isna(i) else f'Island {int(i)}, not the main island')
-    return reason.where((island != MAIN_ISLAND).fillna(True), '').astype(object)
-
-def epc_off_island(df: pd.DataFrame, island_by_bus: pd.Series | None) -> pd.Series:
-    """
-    Per EPC row: True if its bus is in the seed but outside the main island (a blank island too). A bus not in the seed
-    is False: the PWB has nothing there to turn off, so the EPC row keeps counting. All False without island_by_bus.
-    """
-    if island_by_bus is None or not len(df):
-        return pd.Series(False, index=df.index)
-    return df['BusNum'].isin(island_by_bus.index) & (df['BusNum'].map(island_by_bus) != MAIN_ISLAND).fillna(True)
-
-def is_island_reason(reason: pd.Series) -> pd.Series:
-    return reason.astype(str).str.startswith(('Island ', 'No island'))
-
-def print_islanded(counts: dict[str, int], reasons: Iterable[str]) -> None:
-    """One line for the units found outside the main island, if any."""
-    if any(counts.values()):
-        names = sorted({r.split(',')[0].replace('Island ', '') if r != 'No island' else 'blank' for r in reasons})
-        print(f'Outside the main island, to be turned off: {counts.get("Gen", 0)} gens and {counts.get("Load", 0)} loads '
-              f'(islands {", ".join(names)}).')
-
-def turn_off_targets(df: pd.DataFrame, table: str, mask: Sequence[bool] | pd.Series | np.ndarray) -> None:
-    """Targets of the rows in mask: every status Open, and the MW/Mvar fields it zeroes at 0 (STATUS)."""
-    for status, zeroed in STATUS[table].items():
-        df.loc[mask, f'{status}_Target'] = 'Open'
-        df.loc[mask, [f'{c}_Target' for c in zeroed]] = 0.0
-
-def exclude_islands(targets: dict[str, pd.DataFrame], island_by_bus: pd.Series | None) -> None:
-    """
-    Per-unit (topology) targets: gens/loads outside the main island (island_reason()) are excluded from scaling, with
-    that reason even over an earlier one (e.g. a second island's own 'Swing Unit'), and targeted Open at 0 MW, for
-    turn_off_islanded() to write.
-    """
-    counts, reasons = {}, set()
-    for table, df in targets.items():
-        r = island_reason(df, island_by_bus)
-        off = (r != '') & (df['ID'] != prep.SWING_ID)     # Never the giant swing.
-        df.loc[off, 'ExclusionReason'] = r[off]
-        turn_off_targets(df, table, off)
-        counts[table] = int((off & (df['Status'] == 'Closed')).sum())
-        reasons |= set(r[off])
-    print_islanded(counts, reasons)
-
-def turn_off_islanded(SimAuto: pw.SimAutoApi, targets: dict[str, pd.DataFrame]) -> None:
-    """
-    With the case open, before scaling: writes every gen/load outside the main island (its ExclusionReason is an island
-    one) that is Closed now Open at 0 MW, as its targets say. Each write is solve-checked and bisected; those which
-    diverge stay as they are (printed; the exceptions sheet's Final Status shows them Closed).
-    """
-    counts, failed_ids = {}, []
-    for table in ('Load', 'Gen'):       # Loads first: a live island's gens (its slack too) can't go while it has load.
-        df = targets[table]
-        rows = df[is_island_reason(df['ExclusionReason']) & (df['Status'] == 'Closed')]
-        if not len(rows):
-            continue
-        new_df = rows.copy()
-        for c in [*STATUS[table], *SCALED[table]]:
-            new_df[c] = rows[f'{c}_Target']
-        failed = apply_rows(SimAuto, table, df, new_df[['BusNum', 'ID', *STATUS[table], *SCALED[table]]])
-        counts[table] = len(rows) - len(failed)
-        failed_ids += list(failed)
-    if counts:
-        print(f'Turned off {counts.get("Gen", 0)} gens and {counts.get("Load", 0)} loads outside the main island'
-              + (f'; {len(failed_ids)} stay on (the case diverged without them): {", ".join(map(str, failed_ids[:5]))}'
-                 + (' ...' if len(failed_ids) > 5 else '') if failed_ids else '') + '.')
 
 def hold_voltage(targets: dict[str, pd.DataFrame], vpu_by_bus: pd.Series) -> None:
     # Once a bus exceeds the vmin/vmax limits, hold its gens/loads back from scaling until it recovers.
@@ -496,9 +400,11 @@ class Run:
     One scaling run, for the `exceptions` and `runs` sheets.
     name: 'prebalance', 'main', 'midrun<N>', 'distgen', 'makeup', 'pretest' or 'balance<N>'. log: what iterate_to_gen_load_targets() returned (or the error's `.log`).
     moved: the tables a correction run scaled (balance_targets() / makeup_targets() / prebalance), after scaling; None
-    for the main run. area.areas() counts those of 'makeup' and 'balance<N>' runs in the ledger, and no others: a new
-    kind of run with `moved` must be added there if it should count. before / after: the swing's MW
-    around the run (NaN: not measured). at: a midrun balance's main progress, e.g. '50 of 100'. note: short flags.
+    for the main run. hour_log.areas() counts them for the runs with a `ledger` only: a new kind of run with `moved`
+    must set it if it should count. before / after: the swing's MW around the run (NaN: not measured).
+    at: a midrun balance's main progress, e.g. '50 of 100'. note: short flags (add_note()).
+    ledger: the areas sheet column its moved MW count in ('Balance MW', 'Make-up MW'); '': none (they reach it through
+    the targets, or there are none).
     """
     name: str
     log: dict = field(default_factory=dict)
@@ -507,117 +413,11 @@ class Run:
     after: float = np.nan
     at: str = ''
     note: str = ''
+    ledger: str = ''
 
-EXCEPTION_COLUMNS = ['Table', 'ObjectID', 'AreaNumber', 'Group', 'BusNum', 'Seed MW', 'Target MW', 'Final MW', 'Final Status', 'Reason']
-RUN_COLUMNS = ['Run', 'At', 'Swing MW Before', 'Swing MW After', 'Gen MW Moved', 'Load MW Moved', 'Steps', 'Diverged Steps', 'Note']
-_P = ['SMW', 'IMW', 'ZMW']
-
-def _by_id(df: pd.DataFrame) -> pd.DataFrame:
-    return df.set_index('ObjectID') if 'ObjectID' in df.columns else df
-
-def _mw(table: str, df: pd.DataFrame, suffix: str = '') -> pd.Series:
-    """Gen MWSetPoint, or Load SMW + IMW + ZMW (the columns present), each with `suffix`."""
-    if table == 'Gen':
-        return df[f'MWSetPoint{suffix}']
-    return df[[f'{c}{suffix}' for c in _P if f'{c}{suffix}' in df.columns]].sum(axis=1)
-
-def _element_info(table: str, df: pd.DataFrame) -> dict:
-    """{ObjectID: AreaNumber, Group, BusNum, Seed MW, Target MW} of a targets table (blank where the table lacks it)."""
-    if not len(df):
-        return {}
-    from . import area      # Not at import: area imports this module.
-    nan = pd.Series(np.nan, index=df.index)
-    if table == 'Gen':
-        seed = df['MWSetPoint_Seed'] if 'MWSetPoint_Seed' in df else nan
-        group = area.classify_gen_type(df) if {'UnitTypeCode', 'FuelTypeCode'} <= set(df.columns) else pd.Series('', index=df.index)
-        target = df['Planned MW'] if 'Planned MW' in df else df['MWSetPoint_Target'] if 'MWSetPoint_Target' in df else nan
-    else:
-        seed = df['P_Seed'] if 'P_Seed' in df else _mw(table, df, '_Seed') if f'{_P[0]}_Seed' in df else nan
-        group = pd.Series('Load', index=df.index)
-        target = df['Planned MW'] if 'Planned MW' in df else _mw(table, df, '_Target') if f'{_P[0]}_Target' in df else nan
-    frame = pd.DataFrame({'AreaNumber': df['AreaNumber'] if 'AreaNumber' in df else nan, 'Group': group,
-                          'BusNum': df['BusNum'] if 'BusNum' in df else nan, 'Seed MW': seed, 'Target MW': target})
-    return frame.to_dict('index')
-
-def exceptions(runs: list[Run], targets: dict[str, pd.DataFrame] | None = None, final: dict[str, pd.DataFrame] | None = None) -> pd.DataFrame:
-    """
-    The `exceptions` sheet (EXCEPTION_COLUMNS): a row per gen, load, STATCOM or opened branch not left on plan.
-    Reason: '<run>: <reason>' for each run which excluded it or changed the network, joined by '; ' in run order.
-    Gens/loads whose final status differs from their target (main `targets`) with no other reason get 'not on target status'.
-    The swing ('Swing Unit') is left out. targets: the main scaling's tables (Seed, Target; None: blank). final: read_case()
-    tables of the scaled case, with ObjectID, Status and MW (None: Final columns blank).
-    """
-    reasons: dict[tuple, list[str]] = {}
-    network: dict[tuple, dict] = {}
-    for run in runs:
-        for table in ('Gen', 'Load'):
-            df = run.log.get(table.lower())
-            if df is None or not len(df):
-                continue
-            for oid, reason in df['ExclusionReason'].items():
-                if reason and reason != 'Swing Unit':
-                    reasons.setdefault((table, oid), []).append(f'{run.name}: {reason}')
-        sc = run.log.get('statcom_bus_df')
-        if sc is not None and 'BusNum' in sc.columns:
-            for bus, closed in zip(sc['BusNum'], sc['Closed']):
-                key = ('STATCOM', f'{bus} {STATCOM_ID}')
-                reasons.setdefault(key, []).append(f'{run.name}: ' + ('STATCOM added' if closed else 'STATCOM tried, rolled back (not in the case)'))
-                network[key] = {'BusNum': bus, 'Final Status': 'Closed' if closed else ''}
-        br = run.log.get('dropped_branch_df')
-        if br is not None and 'ObjectID' in br.columns:
-            for oid in br['ObjectID']:
-                reasons.setdefault(('Branch', oid), []).append(f'{run.name}: branch opened (collapse)')
-                network[('Branch', oid)] = {'Final Status': 'Open'}
-
-    finals = {t: _by_id(df) for t, df in (final or {}).items()}
-    info: dict[str, dict] = {}
-    for table in ('Gen', 'Load'):
-        sources = [] if targets is None or table not in targets else [targets[table]]
-        sources += [r.log[table.lower()] for r in runs if table.lower() in r.log]
-        info[table] = {}
-        for df in sources:
-            for oid, v in _element_info(table, df).items():
-                info[table].setdefault(oid, v)
-        if targets is not None and table in targets and table in finals and 'Status_Target' in targets[table]:
-            t, f = targets[table], finals[table]
-            common = t.index.intersection(f.index)
-            off = (t.loc[common, 'Status_Target'] != f.loc[common, 'Status']) & (t.loc[common, 'ExclusionReason'] != 'Swing Unit')
-            for oid in common[off.to_numpy()]:
-                reasons.setdefault((table, oid), ['not on target status'])
-
-    rows = []
-    for key in sorted(reasons, key=lambda k: ('Gen', 'Load', 'STATCOM', 'Branch').index(k[0])):
-        table, oid = key
-        row = {'Table': table, 'ObjectID': oid, 'AreaNumber': pd.NA, 'Group': '', 'BusNum': pd.NA, 'Seed MW': np.nan,
-               'Target MW': np.nan, 'Final MW': np.nan, 'Final Status': '', **network.get(key, {}), **info.get(table, {}).get(oid, {})}
-        if table in finals and oid in finals[table].index:
-            f = finals[table].loc[[oid]]
-            row['Final MW'], row['Final Status'] = float(_mw(table, f).iloc[0]), f['Status'].iloc[0]
-        row['Reason'] = '; '.join(dict.fromkeys(reasons[key]))
-        rows.append(row)
-    out = pd.DataFrame(rows, columns=EXCEPTION_COLUMNS)
-    for c in ('AreaNumber', 'BusNum'):
-        out[c] = pd.to_numeric(out[c]).astype('Int64')
-    for c in ('Seed MW', 'Target MW', 'Final MW'):
-        out[c] = out[c].astype(float)
-    return out
-
-def runs_sheet(runs: list[Run]) -> pd.DataFrame:
-    """The `runs` sheet (RUN_COLUMNS): a row per scaling run. MW moved: balances only (area.mw_changes())."""
-    from . import area
-    rows = []
-    for run in runs:
-        moved = area.mw_changes(run.moved) if run.moved is not None else {}
-        steps = run.log.get('step_df')
-        result = steps['Result'] if steps is not None and 'Result' in steps.columns else pd.Series(dtype=object)
-        rows.append({'Run': run.name, 'At': run.at, 'Swing MW Before': run.before, 'Swing MW After': run.after,
-                     'Gen MW Moved': moved.get('Gen MW Change', np.nan), 'Load MW Moved': moved.get('Load MW Change', np.nan),
-                     'Steps': len(result), 'Diverged Steps': int((result != 'Solved').sum()),
-                     'Note': run.note})
-    out = pd.DataFrame(rows, columns=RUN_COLUMNS)
-    for c in ('Swing MW Before', 'Swing MW After', 'Gen MW Moved', 'Load MW Moved'):
-        out[c] = out[c].astype(float)
-    return out
+    def add_note(self, text: str) -> None:
+        """Appends to the note, '; ' between. Text that starts 'failed' or 'stopped' makes the hour's Status 'check' (hour_log.hour_row())."""
+        self.note = '; '.join(filter(None, [self.note, text]))
 
 def iterate_to_gen_load_targets(SimAuto: pw.SimAutoApi, targets: dict[str, pd.DataFrame], pvqv_df: pd.DataFrame | None = None,
                                 after_step: AfterStep | None = None,
@@ -630,7 +430,7 @@ def iterate_to_gen_load_targets(SimAuto: pw.SimAutoApi, targets: dict[str, pd.Da
     the gens/loads which diverge are held back at their last good values, and the rest go ahead.
     Held gens/loads (including those on buses outside the voltage band) are retried after each step, and again at the end.
     pvqv_df: optional PVQV sensitivities. If given, gens/loads with a large linear dV estimate are excluded up front.
-    after_step: optional function(SimAuto, targets, progress), called after each step (e.g. area.midrun_balancer()).
+    after_step: optional function(SimAuto, targets, progress), called after each step (e.g. balance.midrun_balancer()).
         If it returns a number, the next step is at most that (at least 1), e.g. to keep the swing from moving too far.
     label: names this run in the printed progress, to tell a balance's own scaling from the main one.
     initial_step: first step (default INITIAL_STEP). Balances, a move of a few percent, start at MAX_STEP.

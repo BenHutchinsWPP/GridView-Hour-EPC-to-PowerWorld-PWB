@@ -93,7 +93,7 @@ gen_types_from_pwb = true
 # The GenTypes. Add one here to give it its own group, then map unit/fuel codes to it below.
 gen_types = ["Solar", "Hydro", "Wind", "Thermal", "Battery Storage", "Unknown"]
 
-# Overrides of the unit type -> GenType map in Scripts/area.py (UNIT_GENTYPE). "fuel" = decide by the fuel type.
+# Overrides of the unit type -> GenType map in Scripts/case_tables.py (UNIT_GENTYPE). "fuel" = decide by the fuel type.
 [area.unit_gentype]
 # PS = "Battery Storage"
 # CP = "Battery Storage"

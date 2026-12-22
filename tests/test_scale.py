@@ -10,8 +10,8 @@ import threading
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from helpers import FakeSimAuto, LOAD_P_ALL, SwingSimAuto, gens, loads, results, swing_case, targets_df
-from Scripts import pw, scale, area
+from helpers import FakeSimAuto, LOAD_P_ALL, SwingSimAuto, gens, loads, results, saved_settings, swing_case, targets_df
+from Scripts import pw, scale, area, balance, hour_log, islands, case_tables
 
 def scaling_targets(gen_status):
     """g1 on bus 1 and g2 on bus 2 scaling up; l1 scaling up and l2 closing in."""
@@ -222,14 +222,14 @@ def exceptions_run():
     sa = SwingSimAuto(gen, load)
     sa.bad = {'4'}                                              # Any write to g3 diverges: held in main, then excluded.
     targets, _ = area.build_targets({'Load': epc_load, 'Gen': epc_gen}, {'Load': load, 'Gen': gen}, swing_buses=[99])
-    after_step, midruns = area.midrun_balancer(sa)
+    after_step, midruns = balance.midrun_balancer(sa)
     main = scale.Run('main', scale.iterate_to_gen_load_targets(sa, targets, after_step=after_step))
-    return sa, targets, [main, *midruns, *area.balance_swing(sa, targets)]
+    return sa, targets, [main, *midruns, *balance.balance_swing(sa, targets)]
 
 def test_exceptions_and_runs_sheets_have_fixed_columns_and_one_row_per_element_and_run():
     sa, targets, runs = exceptions_run()
-    ex, rs = scale.exceptions(runs, targets, area.read_case(sa)), scale.runs_sheet(runs)
-    assert ex.columns.tolist() == scale.EXCEPTION_COLUMNS and rs.columns.tolist() == scale.RUN_COLUMNS
+    ex, rs = hour_log.exceptions(runs, targets, case_tables.read_case(sa)), hour_log.runs_sheet(runs)
+    assert ex.columns.tolist() == hour_log.EXCEPTION_COLUMNS and rs.columns.tolist() == hour_log.RUN_COLUMNS
     assert not ex.duplicated(['Table', 'ObjectID']).any()
     assert rs['Run'].tolist() == [r.name for r in runs] and rs['Run'].iloc[0] == 'main' and len(rs) >= 3
     assert all(n.startswith(('main', 'midrun', 'balance')) and '_' not in n for n in rs['Run'])
@@ -246,7 +246,7 @@ def test_exceptions_join_reasons_from_main_and_a_balance_and_name_the_balance():
     bal['Gen'].loc['g3', 'ExclusionReason'] = 'Voltage'         # Pretend the last balance excluded g3 too (and g1 for the first time).
     bal['Gen'].loc['g1', 'ExclusionReason'] = 'Voltage'
     runs[-1].log = {'gen': bal['Gen'][bal['Gen']['ExclusionReason'] != ''], 'load': bal['Load'].iloc[:0]}
-    ex = scale.exceptions(runs, targets, area.read_case(sa)).set_index('ObjectID')
+    ex = hour_log.exceptions(runs, targets, case_tables.read_case(sa)).set_index('ObjectID')
     assert ex.loc['g1', 'Reason'] == f'{runs[-1].name}: Voltage'
     assert ex.loc['g3', 'Reason'] == f'main: {targets["Gen"].loc["g3", "ExclusionReason"]}; {runs[-1].name}: Voltage'
 
@@ -258,12 +258,12 @@ def test_exceptions_list_network_changes_and_target_status_misses():
                                  MWSetPoint=[0.0, 5.0]).assign(ExclusionReason=['Swing Unit', '']),
                'Load': targets_df(ObjectID=[], BusNum=[])}
     final = {'Gen': pd.DataFrame({'ObjectID': ['sw', 'g1'], 'Status': ['Open', 'Open'], 'MWSetPoint': [0.0, 0.0]}), 'Load': pd.DataFrame({'ObjectID': []})}
-    ex = scale.exceptions(runs, targets, final)
+    ex = hour_log.exceptions(runs, targets, final)
     assert ex[['Table', 'ObjectID', 'Reason']].values.tolist() == [
         ['Gen', 'g1', 'not on target status'], ['STATCOM', '5 SC', 'midrun3: STATCOM added'],
         ['STATCOM', '6 SC', 'midrun3: STATCOM tried, rolled back (not in the case)'], ['Branch', 'b1', 'main: branch opened (collapse)']]
     assert pd.isna(ex['AreaNumber'].loc[3]) and ex.loc[0, 'Final Status'] == 'Open' and ex.loc[0, 'Target MW'] == 5.0   # No Swing Unit row.
-    assert scale.exceptions([], None, None).columns.tolist() == scale.EXCEPTION_COLUMNS and len(scale.runs_sheet([])) == 0
+    assert hour_log.exceptions([], None, None).columns.tolist() == hour_log.EXCEPTION_COLUMNS and len(hour_log.runs_sheet([])) == 0
 
 def test_balance_starts_at_the_largest_step():
     log = scale.iterate_to_gen_load_targets(FakeSimAuto(), scaling_targets(gen_status='Closed')[0], initial_step=scale.MAX_STEP)
@@ -296,9 +296,10 @@ def test_exclude_islands_names_the_island_and_targets_it_off():
     gen.loc['gx', 'ExclusionReason'] = 'Swing Unit'
     load = targets_df(ObjectID=['l1', 'l2'], BusNum=[1, 2], ID='1', Status='Closed', Status_Target='Closed', DistStatus='Open',
                       DistStatus_Target='Open', **{c: 5.0 for c in LOAD_P_ALL}, **{f'{c}_Target': 6.0 for c in LOAD_P_ALL})
-    islands = pd.Series([1.0, 3.0, np.nan], index=[1, 2, 4])
-    scale.exclude_islands({'Gen': gen, 'Load': load}, islands)
+    island_by_bus = pd.Series([1.0, 3.0, np.nan], index=[1, 2, 4])
+    islands.exclude_islands({'Gen': gen, 'Load': load}, island_by_bus)
     assert gen.loc['gs', 'ExclusionReason'] == '' and gen.loc['gs', 'Status_Target'] == 'Closed'   # The giant swing stays.
+    assert gen['Islanded'].to_dict() == {'g1': False, 'g2': True, 'g4': True, 'g5': True, 'gx': True, 'gs': False}
     gen = gen.drop(index='gs')
     assert gen['ExclusionReason'].to_dict() == {'g1': '', 'g2': 'Island 3, not the main island', 'g4': 'No island',
                                                 'g5': 'No island', 'gx': 'Island 3, not the main island'}
@@ -311,9 +312,11 @@ def test_turn_off_islanded_writes_island_units_open_and_keeps_those_which_diverg
     gen = targets_df(ObjectID=['g1', 'g2', 'g3'], BusNum=[1, 2, 3], ID='1', Status='Closed', Status_Target=['Closed', 'Open', 'Open'],
                      MWSetPoint=50.0, MWSetPoint_Target=[60.0, 0.0, 0.0])
     gen.loc[['g2', 'g3'], 'ExclusionReason'] = 'Island 2, not the main island'
+    gen['Islanded'] = [False, True, True]
     load = targets_df(ObjectID=['l1'], BusNum=[1], ID='1', Status='Closed', Status_Target='Closed', DistStatus='Open',
                       DistStatus_Target='Open', **{c: 5.0 for c in LOAD_P_ALL}, **{f'{c}_Target': 6.0 for c in LOAD_P_ALL})
     load.loc['l1', 'ExclusionReason'] = 'Island 2, not the main island'
+    load['Islanded'] = True
     load.loc['l1', ['Status_Target', *[f'{c}_Target' for c in LOAD_P_ALL]]] = ['Open'] + [0.0] * len(LOAD_P_ALL)
     class Ordered(FakeSimAuto):
         tables = []
@@ -321,7 +324,7 @@ def test_turn_off_islanded_writes_island_units_open_and_keeps_those_which_diverg
             self.tables.append(table)
             return super().ChangeParametersMultipleElementRect(table, fields, rows)
     sa = Ordered(bad={'3'})                                                      # Turning g3 off diverges.
-    scale.turn_off_islanded(sa, {'Gen': gen, 'Load': load})
+    islands.turn_off_islanded(sa, {'Gen': gen, 'Load': load})
     assert sa.tables[0] == 'Load'                                                # Loads go first.
     assert sa.applied[('Gen', '2')]['Status'] == 'Open' and ('Gen', '3') not in sa.applied and ('Gen', '1') not in sa.applied
     assert gen.loc['g2', 'Status'] == 'Open' and gen.loc['g2', 'MWSetPoint'] == 0.0 and gen.loc['g3', 'Status'] == 'Closed'
@@ -329,12 +332,12 @@ def test_turn_off_islanded_writes_island_units_open_and_keeps_those_which_diverg
 def test_seed_islands_are_not_checked_when_the_swing_is_not_in_island_1():
     gen, load = swing_case()
     sa = SwingSimAuto(gen, load, slack=[1])
-    got = scale.seed_islands(sa, [1])
+    got = islands.seed_islands(sa, [1])
     assert got is not None and got.to_dict() == {1: 1, 2: 1, 3: 1, 99: 1}
     sa.islands = {1: '2'}
-    assert scale.seed_islands(sa, [1]) is None
+    assert islands.seed_islands(sa, [1]) is None
     sa.islands = {2: '2'}                                                       # A live second island with its own slack bus.
-    got = scale.seed_islands(sa, [1, 2])
+    got = islands.seed_islands(sa, [1, 2])
     assert got is not None and got.to_dict()[2] == 2
 
 def test_a_unit_on_a_bus_out_of_band_from_the_start_is_held_before_scaling_begins():
@@ -364,7 +367,36 @@ def test_a_unit_at_its_target_is_not_held_for_voltage_and_gets_its_status():
         scale.iterate_to_gen_load_targets(LowAtEndSimAuto(), t)
     g = t['Gen']
     assert g.loc['g2', 'Status'] == 'Open' and g.loc['g2', 'ExclusionReason'] == '' and g.loc['g2', 'Progress'] == scale.RESOLUTION
-    assert 'g2' not in set(scale.exceptions([], t)['ObjectID'])
+    assert 'g2' not in set(hour_log.exceptions([], t)['ObjectID'])
+
+def test_the_hour_status_is_the_same_from_memory_and_from_a_workbook():
+    def noted(name, *texts):
+        run = scale.Run(name)
+        for text in texts:
+            run.add_note(text)
+        return run
+    main = lambda: noted('main')
+    cases = [([main()], 'ok'), ([main(), noted('balance1', 'failed: x')], 'check'),
+             ([main(), noted('makeup', 'gen asked +1 MW', 'stopped: x')], 'check'),
+             ([main(), noted('balance10', 'stopped at max rounds')], 'check'), ([noted('balance1')], 'incomplete')]
+    with tempfile.TemporaryDirectory() as d:
+        for i, (runs, status) in enumerate(cases):
+            sheet = hour_log.runs_sheet(runs)
+            fp = Path(d) / f'{i}.xlsx'
+            pw.write_excel(fp, {'runs': sheet})
+            back = pd.read_excel(fp, sheet_name='runs')
+            assert hour_log.hour_row('h', {'runs': sheet})['Status'] == status, (i, status)
+            assert hour_log.hour_row('h', {'runs': back})['Status'] == status, (i, status)
+        old = pd.read_excel(Path(d) / '0.xlsx', sheet_name='runs').drop(columns='Note')       # Older logs have no Note column.
+        assert hour_log.hour_row('h', {'runs': old})['Status'] == 'ok'
+
+def test_a_final_balance_out_of_rounds_makes_the_hour_check():
+    gen, load = swing_case()
+    with saved_settings(), contextlib.redirect_stdout(io.StringIO()):
+        balance.BALANCE_MAX_ROUNDS = 1
+        runs = balance.balance_swing(SwingSimAuto(gen, load.assign(SMW=400.0)))
+    assert [(r.name, r.note) for r in runs] == [('balance1', 'stopped at max rounds')]
+    assert hour_log.hour_row('h', {'runs': hour_log.runs_sheet([scale.Run('main'), *runs])})['Status'] == 'check'
 
 if __name__ == '__main__':
     tests = [f for name, f in dict(globals()).items() if name.startswith('test_')]

@@ -1,18 +1,18 @@
 """
 Step 01, both modes: seed preparation which doesn't change topology. Switches shunts for voltage, fault duty and
 PVQV sensitivities, the giant swing, and turning off area AGC. (Terminal voltage control is
-Scripts/GenTerminalVoltageControl.aux, loaded by step 01.) Topology matching is in topo.py.
+Scripts/GenTerminalVoltageControl.aux, loaded by step 01.) Topology matching is in topology.py.
 Also turns the seed's loads into constant power, so a scaled hour moves one number per load.
 """
 import pandas as pd
 from . import pw
+from .swing import SWING_ID, slack_buses
 
 # ------------------ Tuning thresholds ------------------
 SHUNT_VLOW = 0.92               # Switch shunts when bus Vpu drops below this...
 SHUNT_VHIGH = 1.08              # ...or rises above this.
 SHUNT_MAX_ITERATIONS = 10       # Max one-at-a-time shunt switching passes.
 
-SWING_ID = 'xx'     # ID of the giant swing generator.
 SWING_MW_MAX = 20000.0      # Giant swing MW limits. With [area] balance_at_swing_limits, scaling rebalances
 SWING_MW_MIN = -20000.0     # gen & load whenever the swing goes past them.
 
@@ -129,10 +129,6 @@ def get_pvqv(SimAuto: pw.SimAutoApi) -> pd.DataFrame:
 def max_fault_duty_bus(fault_df) -> int:
     return int(fault_df.loc[fault_df['MVA'].idxmax(), 'BusNumber'])
 
-def slack_buses(SimAuto: pw.SimAutoApi) -> list[int]:
-    """The case's swing buses."""
-    return pw.get_df(SimAuto, 'Bus', ['Number', 'Slack']).query("Slack == 'YES'")['Number'].tolist()
-
 def create_giant_swing(SimAuto: pw.SimAutoApi, bus_num: int) -> pd.DataFrame:
     """
     Creates a giant swing/slack unit on the given bus, e.g. max_fault_duty_bus() or slack_buses()[0].
@@ -195,7 +191,7 @@ def constant_power_rows(load: pd.DataFrame) -> pd.DataFrame:
     return out.drop(columns=['NetMW', 'NetMvar'])
 
 def _swing_mw(SimAuto: pw.SimAutoApi) -> float:
-    """MW of the Closed gens on the swing buses. (Not area.swing_mw: area imports this module.)"""
+    """MW of the Closed gens on the swing buses. (Not swing.swing_mw: that one takes only the giant swing on a seed which has one, this one every gen on the swing buses.)"""
     gen = pw.get_df(SimAuto, 'Gen', ['BusNum', 'Status', 'MW'])
     return float(gen.loc[(gen['Status'] == 'Closed') & gen['BusNum'].isin(slack_buses(SimAuto)), 'MW'].sum())
 

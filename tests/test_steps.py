@@ -1,5 +1,5 @@
 """
-Tests for pcm_to_pf.py: create_case, merge, main, workers, progress and Prepared_Settings. Needs no PowerWorld.
+Tests for hour.py (scale_hour) and pcm_to_pf.py: merge, main, workers, progress and Prepared_Settings. Needs no PowerWorld.
     python tests/test_steps.py      (all tests: python tests/run.py [name part])
 """
 import contextlib
@@ -10,10 +10,11 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 import numpy as np
 import pandas as pd
-from helpers import cell, FakeSimAuto, SwingSimAuto, gens, load_step_02, loads, module_settings, restore_settings, saved_settings
-from Scripts import pw, prep, scale, area
+from helpers import cell, FakeSimAuto, SwingSimAuto, gens, hour_files, load_step_02, loads, module_settings, restore_settings, saved_settings, swing_case
+from Scripts import hour, parallel, pw, prep, scale, balance, hour_log, topology, case_tables, area_gen
 
 class CaseSimAuto(SwingSimAuto):
     """SwingSimAuto which also opens and saves cases: `cases` maps a file name to its (gen, load) tables."""
@@ -47,18 +48,18 @@ def test_step_02_area_mode_end_to_end():
     epc_gen = gens([('e1', 1, '1', 'Closed', 'GT', 150.0, 1000.0, 0.0), ('e2', 1, '2', 'Closed', 'HY', 50.0, 1000.0, 0.0)]).assign(BusNum=[1, 2], MW=0.0, NomkV=230.0, BusName='b')
     epc_load = loads([('e1', 1, 'Closed', 300.0, 0.0, 0.0, 30.0)]).assign(BusNum=3, NomkV=230.0, BusName='b')
     with saved_settings(), tempfile.TemporaryDirectory() as d:
-        step = load_step_02(Path(d), 'area')
+        s, gv_fp, out_fp = hour_files(Path(d), 'area')
         sa = CaseSimAuto({'h1.epc': (epc_gen, epc_load), 'Prepared.pwb': (gen, load)}, slack=[99])
-        step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
-        assert (step.out_dir / 'h1.pwb').exists()
-        sheets = pd.read_excel(step.out_dir / 'h1_Log.xlsx', sheet_name=None)
+        hour.scale_hour(sa, gv_fp, out_fp, s)
+        assert out_fp.exists()
+        sheets = pd.read_excel(out_fp.parent / 'h1_Log.xlsx', sheet_name=None)
         assert set(sheets) == {'areas', 'exceptions', 'runs', 'shortfall', 'hydro'}
         assert sheets['shortfall'].empty and 'PWB ID' in sheets['shortfall']     # Every group's PWB units cover it.
         assert sheets['runs']['Run'].tolist()[:2] == ['prebalance', 'main']        # Targets 100 MW short of load: balanced first.
-        assert sorted(fp.name for fp in step.out_dir.glob('*.xlsx')) == ['h1_Log.xlsx']
+        assert sorted(fp.name for fp in out_fp.parent.glob('*.xlsx')) == ['h1_Log.xlsx']
     out = sa.saved['h1.pwb']
     assert ('Gen', '99') not in sa.applied                                      # The swing was never written.
-    assert abs(out['Gen'].loc['xx', 'MW']) < area.BALANCE_TOL_MW                # Balanced to ~0 MW.
+    assert abs(out['Gen'].loc['xx', 'MW']) < balance.BALANCE_TOL_MW                # Balanced to ~0 MW.
     assert (out['Load']['DistStatus'] == 'Open').all() and (out['Load']['Status'] == 'Closed').all()
     areas = sheets['areas'].set_index('Group')
     assert areas['Target MW'].to_dict() == {'Hydro': 50.0, 'Load': 300.0, 'Thermal': 150.0}
@@ -74,16 +75,16 @@ def test_step_02_counts_load_units_as_area_load_and_never_balances_them():
                    ).assign(BusNum=[1, 2, 5, 7], MW=0.0, NomkV=230.0, BusName='b')
     epc_load = loads([('e1', 1, 'Closed', 300.0, 0.0, 0.0, 30.0)]).assign(BusNum=3, NomkV=230.0, BusName='b')
     with saved_settings(), tempfile.TemporaryDirectory() as d:
-        step = load_step_02(Path(d), 'area')
+        s, gv_fp, out_fp = hour_files(Path(d), 'area')
         sa = CaseSimAuto({'h1.epc': (epc_gen, epc_load), 'Prepared.pwb': (gen, load)}, slack=[99])
         seen = []
-        real = area.balance_targets
-        area.balance_targets = lambda *a, **k: seen.append(real(*a, **k)) or seen[-1]
+        real = balance.balance_targets
+        balance.balance_targets = lambda *a, **k: seen.append(real(*a, **k)) or seen[-1]
         try:
-            step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
+            hour.scale_hour(sa, gv_fp, out_fp, s)
         finally:
-            area.balance_targets = real
-        sheets = pd.read_excel(step.out_dir / 'h1_Log.xlsx', sheet_name=None)
+            balance.balance_targets = real
+        sheets = pd.read_excel(out_fp.parent / 'h1_Log.xlsx', sheet_name=None)
     out = sa.saved['h1.pwb']
     assert out['Gen'].loc['m1', 'MWSetPoint'] == -120.0                          # Keyed: the EPC's MW.
     areas = sheets['areas'].set_index('Group')
@@ -101,14 +102,13 @@ def test_step_02_topology_mode_end_to_end():
     epc_gen = pd.concat([epc_gen, gens([('e9', 1, '1', 'Closed', 'GT', 25.0, 100.0, 0.0)]).assign(BusNum=8, MW=0.0, NomkV=230.0, BusName='b9')], ignore_index=True)   # Not in the case.
     epc_load = load.assign(SMW=300.0)
     with saved_settings(), tempfile.TemporaryDirectory() as d:
-        step = load_step_02(Path(d), 'topology')
-        step.run['balance_swing'] = False      # Exact EPC values.
+        s, gv_fp, out_fp = hour_files(Path(d), 'topology', balance_swing=False)
         sa = CaseSimAuto({'h1.epc': (epc_gen, epc_load), 'Prepared.pwb': (gen, load)}, slack=[99, 2])   # h1 is on a slack bus.
-        step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
-        log = pd.read_excel(step.out_dir / 'h1_Log.xlsx', sheet_name=None)
+        hour.scale_hour(sa, gv_fp, out_fp, s)
+        log = pd.read_excel(out_fp.parent / 'h1_Log.xlsx', sheet_name=None)
         assert set(log) == {'exceptions', 'runs', 'epc_only'} and list(log['runs']['Run']) == ['main']
         assert log['epc_only']['ObjectID'].tolist() == ['e9'] and log['epc_only']['MW'].tolist() == [25.0], log['epc_only']
-        assert sorted(fp.name for fp in step.out_dir.glob('*.xlsx')) == ['h1_Log.xlsx']
+        assert sorted(fp.name for fp in out_fp.parent.glob('*.xlsx')) == ['h1_Log.xlsx']
     out = sa.saved['h1.pwb']
     assert out['Gen']['MWSetPoint'].round(6).to_dict() == {'xx': 0.0, 'g1': 150.0, 'h1': 100.0}   # h1: left alone.
     assert out['Load']['SMW'].round(6).tolist() == [300.0]
@@ -128,24 +128,25 @@ def test_step_02_topology_mode_aims_its_own_slack_at_its_epc_value():
                 df.loc[df['BusNum'] == 5, 'MW'] = 0.0         # Island 2 balances itself: nothing reaches the main island's swing.
             return df
     with saved_settings(), tempfile.TemporaryDirectory() as d:
-        step = load_step_02(Path(d), 'topology')
-        step.run['balance_swing'] = True
-        area.BALANCE_TRIGGER_MW = 100.0
+        s, gv_fp, out_fp = hour_files(Path(d), 'topology', balance_swing=True)
+        balance.BALANCE_TRIGGER_MW = 100.0
         sa = TwoIslands({'h1.epc': (epc_gen, epc_load), 'Prepared.pwb': (gen, load)}, slack=[2, 5])
         sa.islands = {5: '2'}
-        real, got = step.topo.compute_pw_targets, {}
+        real, got = topology.compute_pw_targets, {}
         def spy(*args):
+            got['args'] = args
             got['targets'], got['reports'] = real(*args)
             return got['targets'], got['reports']
-        step.topo.compute_pw_targets = spy
+        topology.compute_pw_targets = spy
         try:
-            step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
+            hour.scale_hour(sa, gv_fp, out_fp, s)
         finally:
-            step.topo.compute_pw_targets = real
-        runs = pd.read_excel(step.out_dir / 'h1_Log.xlsx', sheet_name='runs')
+            topology.compute_pw_targets = real
+        runs = pd.read_excel(out_fp.parent / 'h1_Log.xlsx', sheet_name='runs')
+    assert got['args'][1:] == (gv_fp, s.pw_fp, s.dummy_bus_fp)
     swing = got['reports']['swing']
     assert swing.index.tolist() == ['s1'] and swing['EPC MW'].tolist() == [300.0], swing
-    assert abs(runs['Swing MW After'].iloc[-1] - 300.0) <= area.BALANCE_TOL_MW, runs
+    assert abs(runs['Swing MW After'].iloc[-1] - 300.0) <= balance.BALANCE_TOL_MW, runs
     # The pre-balance counts the slack's planned +200 MW: the other gens take only the rest of the load's +300 (105 with dist gen)...
     assert runs['Run'].iloc[0] == 'prebalance' and abs(runs['Gen MW Moved'].iloc[0] - 105.0) < 1e-6, runs
     # ...and the midrun balancer expects the slack to ride up to 300 MW with the scaling (trigger 100), so it never balances.
@@ -156,9 +157,9 @@ def test_step_02_saves_the_case_when_the_log_fails():
     gen, load = two_cases()
     for failure in ('write', 'build'):
         with saved_settings(), tempfile.TemporaryDirectory() as d:
-            step = load_step_02(Path(d), 'area')
+            s, gv_fp, out_fp = hour_files(Path(d), 'area')
             sa = CaseSimAuto({'h1.epc': (gen, load), 'Prepared.pwb': (gen, load)}, slack=[99])
-            real_write, real_areas = pw.write_excel, step.area.areas
+            real_write, real_areas = pw.write_excel, hour_log.areas
             def locked(fp, sheets):
                 if fp.name.endswith('_Log.xlsx') and fp.exists():     # Open in Excel at the final write.
                     raise PermissionError(fp)
@@ -167,12 +168,15 @@ def test_step_02_saves_the_case_when_the_log_fails():
                 if final is not None:
                     raise ValueError('bug in the log')
                 return real_areas(final, *args, **kwargs)
-            step.pw.write_excel, step.area.areas = (locked, real_areas) if failure == 'write' else (real_write, broken)
+            pw.write_excel, hour_log.areas = (locked, real_areas) if failure == 'write' else (real_write, broken)
+            console = io.StringIO()
             try:
-                step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')   # Must not raise.
+                with contextlib.redirect_stdout(console):
+                    hour.scale_hour(sa, gv_fp, out_fp, s)   # Must not raise.
             finally:
-                step.pw.write_excel, step.area.areas = real_write, real_areas
+                pw.write_excel, hour_log.areas = real_write, real_areas
             assert 'h1.pwb' in sa.saved, failure
+            assert 'WARNING: could not write' in console.getvalue(), failure
 
 def area_hour_case():
     gen, load = two_cases()
@@ -182,19 +186,19 @@ def area_hour_case():
 
 def test_step_02_marks_an_hour_that_does_not_solve_at_the_end_as_check():
     with saved_settings(), tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
-        step = load_step_02(Path(d), 'area')
+        s, gv_fp, out_fp = hour_files(Path(d), 'area')
         sa = area_hour_case()
         real_solve = pw.solve
-        # Only the solve create_case() itself makes (the last one) fails.
-        pw.solve = lambda *args, **kwargs: real_solve(*args, **kwargs) and sys._getframe(1).f_code.co_name != 'create_case'
+        # Only the solve scale_hour() itself makes (the last one) fails.
+        pw.solve = lambda *args, **kwargs: real_solve(*args, **kwargs) and sys._getframe(1).f_code.co_name != 'scale_hour'
         try:
-            step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
+            hour.scale_hour(sa, gv_fp, out_fp, s)
         finally:
             pw.solve = real_solve
-        assert (step.out_dir / 'h1.pwb').exists()
-        sheets = pd.read_excel(step.out_dir / 'h1_Log.xlsx', sheet_name=None)
+        assert out_fp.exists()
+        sheets = pd.read_excel(out_fp.parent / 'h1_Log.xlsx', sheet_name=None)
     assert 'stopped: the case does not solve at the end' in sheets['runs']['Note'].iloc[-1], sheets['runs']
-    assert step._hour_row('h1', sheets)['Status'] == 'check'
+    assert hour_log.hour_row('h1', sheets)['Status'] == 'check'
 
 def test_step_02_deletes_the_old_logs_before_any_hour_connects():
     old = {'runs': pd.DataFrame({'Run': ['main'], 'Swing MW After': [0.0], 'Note': ['']})}
@@ -209,14 +213,14 @@ def test_step_02_deletes_the_old_logs_before_any_hour_connects():
             (step.out_dir / 'h2_Log.xlsx').mkdir()                  # Cannot be deleted (open in Excel on Windows; here a folder): a warning.
             def no_seat(*args):
                 raise pw.SimAutoError('no free SimAuto seat')
-            real, pw.connect, step._scale_hours_parallel = pw.connect, no_seat, no_seat
+            real, pw.connect, parallel.scale_hours = (pw.connect, parallel.scale_hours), no_seat, no_seat
             try:
                 step.scale_hours(workers)
                 assert False
             except pw.SimAutoError:
                 pass
             finally:
-                pw.connect = real
+                pw.connect, parallel.scale_hours = real
             assert not (step.out_dir / 'h1_Log.xlsx').exists() and (step.out_dir / 'h3_Log.xlsx').exists()
             assert 'WARNING: could not delete the old h2_Log.xlsx' in out.getvalue()
 
@@ -225,7 +229,7 @@ def test_merge_lists_an_hour_without_a_log_as_no_log():
         step = load_step_02(Path(d), 'area')
         for name in ('h0', 'h2'):
             (step.gv_dir / f'{name}.epc').write_text('')
-        runs = pd.DataFrame({'Run': ['main'], 'Swing MW After': [1.0]}).reindex(columns=scale.RUN_COLUMNS)
+        runs = pd.DataFrame({'Run': ['main'], 'Swing MW After': [1.0]}).reindex(columns=hour_log.RUN_COLUMNS)
         pw.write_excel(step.out_dir / 'h1_Log.xlsx', {'runs': runs})
         hours = pd.read_excel(step.merge(step.out_dir), sheet_name='hours')
         assert hours['Hour'].tolist() == ['h0', 'h1', 'h2'] and hours['Status'].tolist() == ['no log', 'ok', 'no log'], hours
@@ -238,13 +242,12 @@ def test_merge_lists_an_hour_without_a_log_as_no_log():
 
 def test_hour_row_counts_only_statcoms_which_stayed_closed():
     exc = pd.DataFrame({'Table': ['STATCOM', 'STATCOM', 'STATCOM', 'Gen'], 'ObjectID': ['a', 'b', 'c', 'g'],
-                        'Final Status': ['Closed', 'Open', '', 'Closed']}).reindex(columns=scale.EXCEPTION_COLUMNS)
-    runs = pd.DataFrame({'Run': ['main'], 'Swing MW After': [0.0]}).reindex(columns=scale.RUN_COLUMNS)
+                        'Final Status': ['Closed', 'Open', '', 'Closed']}).reindex(columns=hour_log.EXCEPTION_COLUMNS)
+    runs = pd.DataFrame({'Run': ['main'], 'Swing MW After': [0.0]}).reindex(columns=hour_log.RUN_COLUMNS)
     with saved_settings(), tempfile.TemporaryDirectory() as d:
-        step = load_step_02(Path(d), 'area')
         pw.write_excel(Path(d) / 'x.xlsx', {'exceptions': exc, 'runs': runs})      # Blank cells come back as NaN.
         for sheets in ({'exceptions': exc, 'runs': runs}, pd.read_excel(Path(d) / 'x.xlsx', sheet_name=None)):
-            row = step._hour_row('h', sheets)
+            row = hour_log.hour_row('h', sheets)
             assert row['Exceptions STATCOM'] == 1 and row['Exceptions Gen/Load'] == 1, row
 
 def test_step_01_runs_to_the_end_and_carries_on_when_its_workbooks_are_locked():
@@ -294,12 +297,12 @@ def test_step_01_topology_mode_carries_on_when_its_created_elements_workbook_is_
         step.seed_dir.mkdir()
         (step.seed_dir / 'seed.pwb').write_text('')
         gen, load = two_cases()
-        real = {name: getattr(step.topo, name) for name in fakes}
+        real = {name: getattr(step.topology, name) for name in fakes}
         real_connect, real_write = pw.connect, pw.write_excel
         pw.connect, pw.write_excel = lambda: CaseSimAuto({'seed.pwb': (gen, load)}, slack=[99]), locked
         try:
             for name, f in fakes.items():
-                setattr(step.topo, name, f)
+                setattr(step.topology, name, f)
             step.prepare()
             assert False
         except Reached:
@@ -307,7 +310,7 @@ def test_step_01_topology_mode_carries_on_when_its_created_elements_workbook_is_
         finally:
             pw.connect, pw.write_excel = real_connect, real_write
             for name, f in real.items():
-                setattr(step.topo, name, f)
+                setattr(step.topology, name, f)
         assert 'WARNING: could not write Prepared_CreatedElements.xlsx' in out.getvalue()
 
 def test_merge_reports_merges_hour_logs():
@@ -322,18 +325,18 @@ def test_merge_reports_merges_hour_logs():
         out_dir.mkdir()
         setattr(merge_reports, 'gv_dir', Path(d) / 'HourEPCs')      # Not the repo's own EPCs.
         areas_a = pd.DataFrame({'AreaNumber': [1, 1], 'Group': ['Load', 'Coal'], 'Unmet MW': [1.0, 0.0], 'Not Reached MW': [0.5, 0.0],
-                                'Balance MW': [2.0, 3.0], 'Error MW': [-4.0, 1.0]}).reindex(columns=area.AREAS_COLUMNS)
-        exc_a = pd.DataFrame({'Table': ['Gen', 'STATCOM'], 'ObjectID': ['g1', 'SC1'], 'Final Status': ['Closed', 'Closed']}).reindex(columns=scale.EXCEPTION_COLUMNS)
-        runs_a = pd.DataFrame({'Run': ['main', 'balance1'], 'Swing MW After': [10.0, 25.0]}).reindex(columns=scale.RUN_COLUMNS)
+                                'Balance MW': [2.0, 3.0], 'Error MW': [-4.0, 1.0]}).reindex(columns=hour_log.AREAS_COLUMNS)
+        exc_a = pd.DataFrame({'Table': ['Gen', 'STATCOM'], 'ObjectID': ['g1', 'SC1'], 'Final Status': ['Closed', 'Closed']}).reindex(columns=hour_log.EXCEPTION_COLUMNS)
+        runs_a = pd.DataFrame({'Run': ['main', 'balance1'], 'Swing MW After': [10.0, 25.0]}).reindex(columns=hour_log.RUN_COLUMNS)
         pw.write_excel(out_dir / 'HourA_Log.xlsx', {'areas': areas_a, 'exceptions': exc_a, 'runs': runs_a})
         runs_b = pd.DataFrame({'Run': ['main', 'balance1'], 'Swing MW After': [9.0, 7.0],      # Final balance ran out of rounds.
-                               'Note': ['', 'stopped at max rounds']}).reindex(columns=scale.RUN_COLUMNS)
-        pw.write_excel(out_dir / 'HourB_Log.xlsx', {'areas': pd.DataFrame(columns=area.AREAS_COLUMNS),
+                               'Note': ['', 'stopped at max rounds']}).reindex(columns=hour_log.RUN_COLUMNS)
+        pw.write_excel(out_dir / 'HourB_Log.xlsx', {'areas': pd.DataFrame(columns=hour_log.AREAS_COLUMNS),
                                                     'exceptions': pd.DataFrame(), 'runs': runs_b})
         # HourC: the plan's log, left by a failed hour (no runs): not a result, but its areas rows are still merged.
-        areas_c = pd.DataFrame({'AreaNumber': [2], 'Group': ['Load'], 'Target MW': [50.0]}).reindex(columns=area.AREAS_COLUMNS)
+        areas_c = pd.DataFrame({'AreaNumber': [2], 'Group': ['Load'], 'Target MW': [50.0]}).reindex(columns=hour_log.AREAS_COLUMNS)
         pw.write_excel(out_dir / 'HourC_Log.xlsx', {'areas': areas_c, 'exceptions': pd.DataFrame(),
-                                                    'runs': pd.DataFrame(columns=scale.RUN_COLUMNS)})
+                                                    'runs': pd.DataFrame(columns=hour_log.RUN_COLUMNS)})
         target = merge_reports.merge(out_dir)
         sheets = pd.read_excel(target, sheet_name=None)
     assert set(sheets) == {'hours', 'areas', 'exceptions', 'runs', 'shortfall', 'hydro', 'epc_only'}, set(sheets)
@@ -356,10 +359,10 @@ def test_step_02_console_is_one_summary_line_per_hour():
     epc_load = loads([('e1', 1, 'Closed', 300.0, 0.0, 0.0, 30.0)]).assign(BusNum=3, NomkV=230.0, BusName='b')
     buf = io.StringIO()
     with saved_settings(), tempfile.TemporaryDirectory() as d:
-        step = load_step_02(Path(d), 'area')
+        s, gv_fp, out_fp = hour_files(Path(d), 'area')
         sa = CaseSimAuto({'h1.epc': (epc_gen, epc_load), 'Prepared.pwb': (gen, load)}, slack=[99])
         with contextlib.redirect_stdout(buf):
-            step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
+            hour.scale_hour(sa, gv_fp, out_fp, s)
     lines = buf.getvalue().splitlines()
     summaries = [l for l in lines if 'swing' in l and 'exceptions' in l]
     assert len(summaries) == 1 and summaries[0].startswith('h1: swing') and 'worst error area' in summaries[0], lines
@@ -370,13 +373,12 @@ def test_step_02_log_without_balancing_has_the_end_swing():
     import contextlib, io
     gen, load = two_cases()
     with saved_settings(), tempfile.TemporaryDirectory() as d:
-        step = load_step_02(Path(d), 'area')
-        step.run['balance_swing'] = False
+        s, gv_fp, out_fp = hour_files(Path(d), 'area', balance_swing=False)
         sa = CaseSimAuto({'h1.epc': (gen, load), 'Prepared.pwb': (gen, load)}, slack=[99])
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
-        runs = pd.read_excel(step.out_dir / 'h1_Log.xlsx', sheet_name='runs')
+            hour.scale_hour(sa, gv_fp, out_fp, s)
+        runs = pd.read_excel(out_fp.parent / 'h1_Log.xlsx', sheet_name='runs')
     assert runs['Run'].tolist() == ['main'] and pd.notna(runs['Swing MW After'].iloc[-1])
     assert 'swing nan' not in out.getvalue()
 
@@ -387,18 +389,18 @@ def test_step_02_plan_left_by_a_failed_hour_has_nothing_reached_yet():
     def fails(*args, **kwargs):
         raise pw.SimAutoError('Could not solve the original input case.')
     with saved_settings(), tempfile.TemporaryDirectory() as d:
-        step = load_step_02(Path(d), 'area')
+        s, gv_fp, out_fp = hour_files(Path(d), 'area')
         sa = CaseSimAuto({'h1.epc': (epc_gen, epc_load), 'Prepared.pwb': (gen, load)}, slack=[99])
-        saved = step.scale.iterate_to_gen_load_targets
-        step.scale.iterate_to_gen_load_targets = fails
+        saved = scale.iterate_to_gen_load_targets
+        scale.iterate_to_gen_load_targets = fails
         try:
-            step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
+            hour.scale_hour(sa, gv_fp, out_fp, s)
             assert False
         except pw.SimAutoError:
             pass
         finally:
-            step.scale.iterate_to_gen_load_targets = saved
-        plan = pd.read_excel(step.out_dir / 'h1_Log.xlsx', sheet_name='areas')
+            scale.iterate_to_gen_load_targets = saved
+        plan = pd.read_excel(out_fp.parent / 'h1_Log.xlsx', sheet_name='areas')
     assert (plan['Not Reached MW'] == 0).all() and (plan['Balance MW'] == 0).all() and plan['Final MW'].isna().all()
 
 def test_step_02_estimates_losses_and_clears_untouched_dist_gen():
@@ -408,17 +410,17 @@ def test_step_02_estimates_losses_and_clears_untouched_dist_gen():
     epc_gen = gens([('e1', 1, '1', 'Closed', 'GT', 150.0, 1000.0, 0.0), ('e2', 1, '2', 'Closed', 'HY', 50.0, 1000.0, 0.0)]).assign(BusNum=[1, 2], MW=0.0, NomkV=230.0, BusName='b')
     epc_load = loads([('e1', 1, 'Closed', 300.0, 0.0, 0.0, 30.0)]).assign(BusNum=3, NomkV=230.0, BusName='b')
     with saved_settings(), tempfile.TemporaryDirectory() as d:
-        step = load_step_02(Path(d), 'area')
+        s, gv_fp, out_fp = hour_files(Path(d), 'area')
         sa = CaseSimAuto({'h1.epc': (epc_gen, epc_load), 'Prepared.pwb': (gen, load)}, slack=[99])
         sa.losses, sa.count_dist = {1: 10.0}, True
         moves = []
-        real = area.prebalance_targets
-        area.prebalance_targets = lambda t, loss_change=0.0, **k: moves.append(loss_change) or real(t, loss_change, **k)
+        real = balance.prebalance_targets
+        balance.prebalance_targets = lambda t, loss_change=0.0, **k: moves.append(loss_change) or real(t, loss_change, **k)
         try:
-            step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
+            hour.scale_hour(sa, gv_fp, out_fp, s)
         finally:
-            area.prebalance_targets = real
-        sheets = pd.read_excel(step.out_dir / 'h1_Log.xlsx', sheet_name=None)
+            balance.prebalance_targets = real
+        sheets = pd.read_excel(out_fp.parent / 'h1_Log.xlsx', sheet_name=None)
     assert abs(moves[0] - 9.6) < 1e-9
     out = sa.saved['h1.pwb']
     assert out['Load'].loc['ln', 'DistStatus'] == 'Open' and out['Load'].loc['ln', 'DistMWInput'] == 0.0
@@ -435,11 +437,11 @@ def test_step_02_warns_once_when_prepared_pwb_is_unconverted():
     epc_gen = gens([('e1', 1, '1', 'Closed', 'GT', 150.0, 1000.0, 0.0)]).assign(BusNum=1, MW=0.0, NomkV=230.0, BusName='b')
     epc_load = loads([('e1', 1, 'Closed', 300.0, 0.0, 0.0, 30.0)]).assign(BusNum=3, NomkV=230.0, BusName='b')
     with saved_settings(), tempfile.TemporaryDirectory() as d:
-        step = load_step_02(Path(d), 'area')
+        s, gv_fp, out_fp = hour_files(Path(d), 'area')
         sa = CaseSimAuto({'h1.epc': (epc_gen, epc_load), 'Prepared.pwb': (gen, load)}, slack=[99])
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
+            hour.scale_hour(sa, gv_fp, out_fp, s)
     assert sum('Rerun step 01' in l for l in out.getvalue().splitlines()) == 1
 
 def test_step_02_excludes_units_outside_the_main_island_before_the_prebalance():
@@ -449,19 +451,19 @@ def test_step_02_excludes_units_outside_the_main_island_before_the_prebalance():
     epc_gen = gens([('e1', 1, '1', 'Closed', 'GT', 150.0, 1000.0, 0.0), ('e2', 1, '2', 'Closed', 'HY', 50.0, 1000.0, 0.0)]).assign(BusNum=[1, 2], MW=0.0, NomkV=230.0, BusName='b')
     epc_load = loads([('e1', 1, 'Closed', 300.0, 0.0, 0.0, 30.0)]).assign(BusNum=3, NomkV=230.0, BusName='b')
     with saved_settings(), tempfile.TemporaryDirectory() as d:
-        step = load_step_02(Path(d), 'area')
+        s, gv_fp, out_fp = hour_files(Path(d), 'area')
         sa = CaseSimAuto({'h1.epc': (epc_gen, epc_load), 'Prepared.pwb': (gen, load)}, slack=[99])
         sa.islands = {2: '2'}
         seen = []
-        real_pb, real_write = area.prebalance_targets, pw.write_excel
+        real_pb, real_write = balance.prebalance_targets, pw.write_excel
         plans = []
-        area.prebalance_targets = lambda t, loss_change=0.0, **k: seen.append(t['Gen'].loc['h1', 'ExclusionReason']) or real_pb(t, loss_change, **k)
-        step.pw.write_excel = lambda fp, sheets: plans.append({k: v.copy() for k, v in sheets.items()}) or real_write(fp, sheets)
+        balance.prebalance_targets = lambda t, loss_change=0.0, **k: seen.append(t['Gen'].loc['h1', 'ExclusionReason']) or real_pb(t, loss_change, **k)
+        pw.write_excel = lambda fp, sheets: plans.append({k: v.copy() for k, v in sheets.items()}) or real_write(fp, sheets)
         try:
-            step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
+            hour.scale_hour(sa, gv_fp, out_fp, s)
         finally:
-            area.prebalance_targets, step.pw.write_excel = real_pb, real_write
-        sheets = pd.read_excel(step.out_dir / 'h1_Log.xlsx', sheet_name=None)
+            balance.prebalance_targets, pw.write_excel = real_pb, real_write
+        sheets = pd.read_excel(out_fp.parent / 'h1_Log.xlsx', sheet_name=None)
     assert seen == ['Island 2, not the main island']
     assert sa.saved['h1.pwb']['Gen'].loc['h1', 'Status'] == 'Open' and sa.saved['h1.pwb']['Gen'].loc['h1', 'MWSetPoint'] == 0.0
     assert plans[0]['exceptions'].set_index('ObjectID').loc['h1', 'Reason'] == 'main: Island 2, not the main island'   # In the plan too.
@@ -477,34 +479,34 @@ def test_step_02_runs_a_makeup_only_in_area_mode_when_something_is_short():
     epc_gen = gens([('e1', 1, '1', 'Closed', 'GT', 150.0, 1000.0, 0.0), ('e2', 1, '2', 'Closed', 'HY', 50.0, 1000.0, 0.0)]).assign(BusNum=[1, 2], MW=0.0, NomkV=230.0, BusName='b')
     epc_load = loads([('e1', 1, 'Closed', 300.0, 0.0, 0.0, 30.0)]).assign(BusNum=3, NomkV=230.0, BusName='b')
     with saved_settings(), tempfile.TemporaryDirectory() as d:
-        step = load_step_02(Path(d), 'area')
+        s, gv_fp, out_fp = hour_files(Path(d), 'area')
         sa = CaseSimAuto({'h1.epc': (epc_gen, epc_load), 'Prepared.pwb': (gen, load)}, slack=[99])
-        step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
-        sheets = pd.read_excel(step.out_dir / 'h1_Log.xlsx', sheet_name=None)
+        hour.scale_hour(sa, gv_fp, out_fp, s)
+        sheets = pd.read_excel(out_fp.parent / 'h1_Log.xlsx', sheet_name=None)
     assert 'makeup' not in sheets['runs']['Run'].tolist()                       # Nothing short: no make-up run.
     assert 'Make-up MW' in sheets['areas'].columns
     with saved_settings(), tempfile.TemporaryDirectory() as d:                  # g1 (bus 1) diverges: Thermal is short.
-        step = load_step_02(Path(d), 'area')
+        s, gv_fp, out_fp = hour_files(Path(d), 'area')
         sa = CaseSimAuto({'h1.epc': (epc_gen, epc_load), 'Prepared.pwb': (gen, load)}, slack=[99])
         sa.bad = {'1'}
-        step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
-        runs = pd.read_excel(step.out_dir / 'h1_Log.xlsx', sheet_name='runs').set_index('Run')
+        hour.scale_hour(sa, gv_fp, out_fp, s)
+        runs = pd.read_excel(out_fp.parent / 'h1_Log.xlsx', sheet_name='runs').set_index('Run')
     assert 'gen asked +129 MW, placed +129 MW' in cell(runs, 'makeup', 'Note')     # No other Thermal unit: h1 (Hydro, same area) takes it.
     with saved_settings(), tempfile.TemporaryDirectory() as d:                  # A make-up error keeps the hour.
-        step = load_step_02(Path(d), 'area')
+        s, gv_fp, out_fp = hour_files(Path(d), 'area')
         sa = CaseSimAuto({'h1.epc': (epc_gen, epc_load), 'Prepared.pwb': (gen, load)}, slack=[99])
         sa.bad = {'1'}
-        real = step.area.makeup_targets
-        step.area.makeup_targets = lambda *a, **k: 1 / 0
+        real = balance.makeup_targets
+        balance.makeup_targets = lambda *a, **k: 1 / 0
         try:
-            step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
+            hour.scale_hour(sa, gv_fp, out_fp, s)
         finally:
-            step.area.makeup_targets = real
-        runs = pd.read_excel(step.out_dir / 'h1_Log.xlsx', sheet_name='runs').set_index('Run')
+            balance.makeup_targets = real
+        runs = pd.read_excel(out_fp.parent / 'h1_Log.xlsx', sheet_name='runs').set_index('Run')
     assert 'h1.pwb' in sa.saved and cell(runs, 'makeup', 'Note').startswith('failed: ZeroDivisionError')
     with saved_settings(), tempfile.TemporaryDirectory() as d:
-        step = load_step_02(Path(d), 'topology')
-        assert step.area.MAKEUP                                                  # On, but area mode only.
+        load_step_02(Path(d), 'topology')
+        assert area_gen.MAKEUP                                                  # On, but area mode only.
 
 def test_step_02_stops_clearly_when_topology_mode_has_no_dummy_bus_file():
     with saved_settings(), tempfile.TemporaryDirectory() as d:
@@ -529,9 +531,9 @@ def step_02_hour_with_a_failure(fail_balance=False, fail_distgen=False):
     epc_load = loads([('e1', 1, 'Closed', 300.0, 0.0, 0.0, 30.0)]).assign(BusNum=3, NomkV=230.0, BusName='b')
     calls, armed = [], []
     with saved_settings(), tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
-        step = load_step_02(Path(d), 'area')
+        s, gv_fp, out_fp = hour_files(Path(d), 'area')
         sa = CaseSimAuto({'h1.epc': (epc_gen, epc_load), 'Prepared.pwb': (gen, load)}, slack=[99])
-        real_iterate, real_read, real_cleanup = scale.iterate_to_gen_load_targets, area.read_case, area.dist_gen_cleanup
+        real_iterate, real_read, real_cleanup = scale.iterate_to_gen_load_targets, case_tables.read_case, hour.dist_gen_cleanup
         def iterate(*args, **kwargs):
             out = real_iterate(*args, **kwargs)
             calls.append(kwargs.get('label'))
@@ -547,15 +549,15 @@ def step_02_hour_with_a_failure(fail_balance=False, fail_distgen=False):
             return real_read(*args, **kwargs)
         def cleanup(*args, **kwargs):
             raise RuntimeError('no dist gen')
-        scale.iterate_to_gen_load_targets, area.read_case = iterate, read_case
+        scale.iterate_to_gen_load_targets, case_tables.read_case = iterate, read_case
         if fail_distgen:
-            area.dist_gen_cleanup = cleanup
+            hour.dist_gen_cleanup = cleanup
         try:
-            step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
+            hour.scale_hour(sa, gv_fp, out_fp, s)
         finally:
-            scale.iterate_to_gen_load_targets, area.read_case, area.dist_gen_cleanup = real_iterate, real_read, real_cleanup
-        assert (step.out_dir / 'h1.pwb').exists()
-        sheets = pd.read_excel(step.out_dir / 'h1_Log.xlsx', sheet_name=None, keep_default_na=False)
+            scale.iterate_to_gen_load_targets, case_tables.read_case, hour.dist_gen_cleanup = real_iterate, real_read, real_cleanup
+        assert out_fp.exists()
+        sheets = pd.read_excel(out_fp.parent / 'h1_Log.xlsx', sheet_name=None, keep_default_na=False)
     if fail_balance:
         assert calls[:2] == [None, 'Final balance 1'], calls         # Round 1 ran, then round 2's read raised.
     return sheets['runs'], sheets['areas'], sa.saved['h1.pwb']
@@ -611,33 +613,63 @@ def test_scale_hours_skips_done_hours_and_hands_the_rest_to_the_workers():
             (step.gv_dir / f'{h}.epc').write_text('')
         (step.out_dir / 'h2.pwb').write_text('')           # Done already.
         handed = []
-        step._scale_hours_parallel = lambda todo, workers: handed.append(([g.name for g, _ in todo], workers))
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            step.scale_hours(8)
-        assert handed == [(['h1.epc', 'h3.epc'], 2)] and 'Skipping h2.epc' in out.getvalue()   # No more workers than hours.
+        real, parallel.scale_hours = parallel.scale_hours, lambda todo, workers, s, out_dir: handed.append(([g.name for g, _ in todo], workers, out_dir))
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                step.scale_hours(8)
+        finally:
+            parallel.scale_hours = real
+        assert handed == [(['h1.epc', 'h3.epc'], 2, step.out_dir)] and 'Skipping h2.epc' in out.getvalue()   # No more workers than hours.
 
 def test_a_worker_writes_the_hour_console_and_reports_a_failure():
     with saved_settings(), tempfile.TemporaryDirectory() as d:
         step = load_step_02(Path(d), 'area')
         console = step.out_dir / 'h1_Console.txt'
-        def fails(SimAuto, gv_fp, out_fp):
+        def fails(SimAuto, gv_fp, out_fp, s):
             print('scaling h1')
             raise ValueError('diverged')
-        step.create_case = fails
-        real_connect = pw.connect
+        real_scale_hour, real_connect = hour.scale_hour, pw.connect
+        hour.scale_hour = fails
         pw.connect = FakeSimAuto
         try:
-            assert step._scale_one(step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb', console) == (None, "ValueError('diverged')")
+            assert parallel._scale_one(step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb', console, step.hour_settings()) == (None, "ValueError('diverged')")
             text = console.read_text()
             assert 'scaling h1' in text and 'Traceback' in text
-            step.create_case = lambda SimAuto, gv_fp, out_fp: 'h1: swing 0.0 MW'
-            assert step._scale_one(step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb', console) == ('h1: swing 0.0 MW', None)
+            hour.scale_hour = lambda SimAuto, gv_fp, out_fp, s: 'h1: swing 0.0 MW'
+            assert parallel._scale_one(step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb', console, step.hour_settings()) == ('h1: swing 0.0 MW', None)
             def no_seat():
                 raise pw.SimAutoError('no free SimAuto seat')
             pw.connect = no_seat                                # A failed connect costs this hour only.
-            assert step._scale_one(step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb', console) == (None, "SimAutoError('no free SimAuto seat')")
+            assert parallel._scale_one(step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb', console, step.hour_settings()) == (None, "SimAutoError('no free SimAuto seat')")
         finally:
-            pw.connect = real_connect
+            hour.scale_hour, pw.connect = real_scale_hour, real_connect
+
+def test_serial_and_worker_hand_the_hour_the_same_settings():
+    with saved_settings(), tempfile.TemporaryDirectory() as d:
+        step = load_step_02(Path(d), 'area')
+        # A value of its own for each: a setting dropped, fixed or taken from another one shows.
+        settings: Any = dict(mode='topology', case_format='PWB99', pretest_gens='pretest', use_pvqv='pvqv', balance_swing='balance')
+        step.run.update(settings, compute_pvqv=True)
+        step.pw_fp, step.pvqv_fp, step.dummy_bus_fp = Path(d) / 'a.pwb', Path(d) / 'b.csv', Path(d) / 'c.aux'
+        for fp in (step.pw_fp, step.pvqv_fp, step.dummy_bus_fp):
+            fp.write_text('')
+        (step.gv_dir / 'h2.epc').write_text('')         # Two hours: enough for two workers.
+        step.prep_stamp_fp.write_text(json.dumps(step.prep_stamp()))
+        want = hour.HourSettings(**settings, pw_fp=Path(d) / 'a.pwb', pvqv_fp=Path(d) / 'b.csv', dummy_bus_fp=Path(d) / 'c.aux')
+        got = []
+        def one_worker(todo, workers, s, out_dir):
+            gv_fp, out_fp = todo[0]
+            parallel._scale_one(gv_fp, out_fp, out_dir / 'h1_Console.txt', s)
+        real_scale_hour, real_connect, real_parallel = hour.scale_hour, pw.connect, parallel.scale_hours
+        hour.scale_hour, parallel.scale_hours = lambda SimAuto, gv_fp, out_fp, s: got.append(s), one_worker
+        pw.connect = FakeSimAuto
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                step.scale_hours(1)
+                step.scale_hours(2)
+        finally:
+            hour.scale_hour, pw.connect, parallel.scale_hours = real_scale_hour, real_connect, real_parallel
+        assert got == [want] * 3, got       # Both hours in turn, then one by a worker.
 
 def test_step_01_is_redone_when_prepared_pwb_was_made_from_other_settings():
     with saved_settings(), tempfile.TemporaryDirectory() as d:
@@ -733,22 +765,43 @@ def test_step_02_refuses_pvqv_left_by_an_older_seed():
             step.check_inputs()
 
 def test_the_progress_bar_reads_each_hours_stage_from_its_console():
-    with saved_settings(), tempfile.TemporaryDirectory() as d:
-        step = load_step_02(Path(d), 'area')
+    with tempfile.TemporaryDirectory() as d:
         fp = Path(d) / 'h1_Console.txt'
-        assert step.hour_progress(fp) == (0, 'starting')                     # No console yet.
+        assert parallel.hour_progress(fp) == (0, 'starting')                     # No console yet.
         lines = ['=== h1.epc ===', 'Seed gen 200 / load 200 MW; target gen 200 / load 300 MW']
         fp.write_text('\n'.join(lines))
-        assert step.hour_progress(fp) == (0, 'planning')
+        assert parallel.hour_progress(fp) == (0, 'planning')
         lines += ['Main scaling: 0 -> 25 of 100: solved', 'Main scaling: 25 -> 75 of 100: diverged, halving']
         fp.write_text('\n'.join(lines))
-        assert step.hour_progress(fp) == (step.MAIN_SHARE * 75 // 100, 'Main scaling')
+        assert parallel.hour_progress(fp) == (parallel.MAIN_SHARE * 75 // 100, 'Main scaling')
         lines += ['Balance 1 (main scaling at 50 of 100): 0 -> 100 of 100: solved']        # A midrun balance.
         fp.write_text('\n'.join(lines))
-        assert step.hour_progress(fp) == (step.MAIN_SHARE * 50 // 100, 'Balance 1')
+        assert parallel.hour_progress(fp) == (parallel.MAIN_SHARE * 50 // 100, 'Balance 1')
         lines += ['Main scaling: 50 -> 100 of 100: solved', 'Main scaling: done', 'Final balance 2: 0 -> 100 of 100: solved']
         fp.write_text('\n'.join(lines))
-        assert step.hour_progress(fp) == (step.MAIN_SHARE, 'Final balance 2')
+        assert parallel.hour_progress(fp) == (parallel.MAIN_SHARE, 'Final balance 2')
+
+def test_the_progress_bar_follows_a_real_console():
+    gen, load = swing_case()
+    epc_gen = gens([('e1', 1, '1', 'Closed', 'GT', 1500.0, 5000.0, 0.0), ('e2', 1, '2', 'Closed', 'HY', 1500.0, 5000.0, 0.0)]).assign(BusNum=[1, 2], MW=0.0, NomkV=230.0, BusName='b')
+    epc_load = loads([('e1', 1, 'Closed', 3000.0, 0.0, 0.0, 30.0)]).assign(BusNum=3, NomkV=230.0, BusName='b')
+    console = io.StringIO()
+    with saved_settings(), tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(console):
+        step = load_step_02(Path(d), 'area')
+        step.run['balance_swing'] = True
+        balance.BALANCE_TRIGGER_MW = 100.0
+        sa = CaseSimAuto({'h1.epc': (epc_gen, epc_load), 'Prepared.pwb': (gen, load)}, slack=[99])
+        sa.bad = {'1'}
+        hour.scale_hour(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb', step.hour_settings())
+        lines = console.getvalue().splitlines()
+        fp = Path(d) / 'h1_Console.txt'
+        seen = []
+        for n in range(len(lines) + 1):
+            fp.write_text('\n'.join(lines[:n]))
+            seen.append(parallel.hour_progress(fp))
+    stages = {stage for _, stage in seen}
+    assert {'Main scaling', 'Balance 1', 'Make-up', 'Final balance 1'} <= stages, stages
+    assert seen[-1] == (parallel.MAIN_SHARE, 'Final balance 1'), seen[-1]
 
 if __name__ == '__main__':
     tests = [f for name, f in dict(globals()).items() if name.startswith('test_')]

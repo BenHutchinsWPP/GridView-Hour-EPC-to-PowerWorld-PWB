@@ -12,7 +12,7 @@ MODE:
     'site'  : per area & Site, each site keeps its planned MW, re-dispatched over its own units by Priority Order.
 Either way each area's (and each area & GenType's) planned total is unchanged: only which listed Hydro units carry it.
 
-pack() runs inside area.gen_targets(), after the plan's make-up, so the plan (Planned MW) includes it.
+pack() runs inside area_gen.gen_targets(), after the plan's make-up, so the plan (Planned MW) includes it.
 """
 from pathlib import Path
 import pandas as pd

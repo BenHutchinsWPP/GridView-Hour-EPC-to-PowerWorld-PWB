@@ -4,17 +4,29 @@ Reads settings.toml (repo root). No dependencies: tomllib is in Python 3.11+.
 [run] holds the switches pcm_to_pf.py reads, returned by load(). Every other section sets the constants of the module
 it names, by upper-cased key: [scale] exclude_vmin = 0.88 sets Scripts/scale.py's EXCLUDE_VMIN. The modules hold the
 defaults, so a key left out of the file keeps its default, and an unknown key (one not in SETTINGS) is an error.
+Most [area] keys set a constant which lives in another module than area.py (see HOMES).
 """
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 from typing import Any
-from . import area, hydro, prep, pw, scale, topo
+from . import area, area_gen, area_load, balance, case_tables, hydro, prep, pw, scale, topology
 
 DEFAULT_FP = Path(__file__).resolve().parents[1] / 'settings.toml'
 
-MODULES = {'pw': pw, 'prep': prep, 'topology': topo, 'area': area, 'scale': scale, 'hydro': hydro}
+MODULES = {'pw': pw, 'prep': prep, 'topology': topology, 'area': area, 'scale': scale, 'hydro': hydro}
+# [area] settings whose constant lives in another module than the section's.
+HOMES = {('area', k): module for module, keys in {
+    balance: ('balance_tol_mw', 'balance_max_rounds', 'balance_trigger_mw', 'balance_at_swing_limits'),
+    case_tables: ('gen_types', 'unit_gentype', 'fuel_gentype', 'manual_unit_types', 'load_unit_types', 'gen_types_from_pwb'),
+    area_load: ('scale_nonconforming', 'netted_gen_ids'),
+    area_gen: ('commit', 'commit_max_cf', 'capacity_types', 'off_at_zero_types', 'max_unknown_share', 'makeup'),
+}.items() for k in keys}
+
+def home(section: str, key: str) -> ModuleType:
+    """The module holding a setting's constant."""
+    return HOMES.get((section, key), MODULES[section])
 
 RUN_DEFAULTS = {
     'mode': 'area',                         # 'area' or 'topology'
@@ -46,8 +58,8 @@ SETTINGS = {
     'hydro': {'mode', 'file', 'unit_target', 'unit_min', 'unit_max'},
 }
 # Code letter sets / maps, and gen IDs: compared against upper-cased codes.
-CODE_KEYS = {(area, 'UNIT_GENTYPE'), (area, 'FUEL_GENTYPE'), (area, 'MANUAL_UNIT_TYPES'), (area, 'LOAD_UNIT_TYPES'),
-             (area, 'NETTED_GEN_IDS')}
+CODE_KEYS = {(case_tables, 'UNIT_GENTYPE'), (case_tables, 'FUEL_GENTYPE'), (case_tables, 'MANUAL_UNIT_TYPES'), (case_tables, 'LOAD_UNIT_TYPES'),
+             (area_load, 'NETTED_GEN_IDS')}
 FUEL = 'fuel'   # In [area.unit_gentype]: decide by the fuel type.
 
 def _check_type(fp: Path, what: str, default: Any, value: Any, allow_int: bool = False) -> None:
@@ -79,7 +91,7 @@ def _check_ranges(fp: Path, get: Callable[[ModuleType, str], Any]) -> None:
     """Rejects values which hang the engine or silently disable it. `get(module, NAME)`: the value the file would set."""
     for name in ('INITIAL_STEP', 'MAX_STEP', 'STEP_SOLVES', 'FINAL_MAX_ROUNDS'):
         _need(fp, _is_int(get(scale, name)), f'[scale] {name.lower()} must be a whole number')
-    _need(fp, _is_int(get(area, 'BALANCE_MAX_ROUNDS')), '[area] balance_max_rounds must be a whole number')
+    _need(fp, _is_int(get(balance, 'BALANCE_MAX_ROUNDS')), '[area] balance_max_rounds must be a whole number')
     workers = get(scale, 'MAX_WORKERS')
     _need(fp, workers is None or (_is_int(workers) and workers >= 1), f'[scale] max_workers must be a whole number of 1 or more, not {workers!r}')
     _need(fp, 1 <= get(scale, 'INITIAL_STEP') <= get(scale, 'MAX_STEP') <= scale.RESOLUTION,
@@ -89,23 +101,23 @@ def _check_ranges(fp: Path, get: Callable[[ModuleType, str], Any]) -> None:
     _need(fp, get(scale, 'EXCLUDE_VMIN') < get(scale, 'EXCLUDE_VMAX'),
           f'[scale] exclude_vmin ({get(scale, "EXCLUDE_VMIN")}) must be below exclude_vmax ({get(scale, "EXCLUDE_VMAX")})')
     _need(fp, get(pw, 'MVA_MISMATCH_THRESHOLD') > 0, f'[pw] mva_mismatch_threshold must be above 0, not {get(pw, "MVA_MISMATCH_THRESHOLD")}')
-    _need(fp, 0 < get(area, 'COMMIT_MAX_CF') <= 1, f'[area] commit_max_cf must be above 0 and at most 1, not {get(area, "COMMIT_MAX_CF")}')
-    _need(fp, get(area, 'BALANCE_MAX_ROUNDS') >= 0, f'[area] balance_max_rounds must be 0 or more, not {get(area, "BALANCE_MAX_ROUNDS")}')
-    _need(fp, get(area, 'BALANCE_TRIGGER_MW') >= 0, f'[area] balance_trigger_mw must be 0 or more, not {get(area, "BALANCE_TRIGGER_MW")}')
-    _need(fp, get(area, 'BALANCE_TOL_MW') > 0, f'[area] balance_tol_mw must be above 0, not {get(area, "BALANCE_TOL_MW")}')
+    _need(fp, 0 < get(area_gen, 'COMMIT_MAX_CF') <= 1, f'[area] commit_max_cf must be above 0 and at most 1, not {get(area_gen, "COMMIT_MAX_CF")}')
+    _need(fp, get(balance, 'BALANCE_MAX_ROUNDS') >= 0, f'[area] balance_max_rounds must be 0 or more, not {get(balance, "BALANCE_MAX_ROUNDS")}')
+    _need(fp, get(balance, 'BALANCE_TRIGGER_MW') >= 0, f'[area] balance_trigger_mw must be 0 or more, not {get(balance, "BALANCE_TRIGGER_MW")}')
+    _need(fp, get(balance, 'BALANCE_TOL_MW') > 0, f'[area] balance_tol_mw must be above 0, not {get(balance, "BALANCE_TOL_MW")}')
     _need(fp, get(prep, 'SWING_MW_MIN') < get(prep, 'SWING_MW_MAX'),
           f'[prep] swing_mw_min ({get(prep, "SWING_MW_MIN")}) must be below swing_mw_max ({get(prep, "SWING_MW_MAX")})')
     _need(fp, get(area, 'SHORTFALL_REPORT_MW') >= 0, f'[area] shortfall_report_mw must be 0 or more, not {get(area, "SHORTFALL_REPORT_MW")}')
     _need(fp, get(area, 'LOSS_EXPONENT') >= 0, f'[area] loss_exponent must be 0 or more, not {get(area, "LOSS_EXPONENT")}')
-    both = get(area, 'MANUAL_UNIT_TYPES') & get(area, 'LOAD_UNIT_TYPES')
+    both = get(case_tables, 'MANUAL_UNIT_TYPES') & get(case_tables, 'LOAD_UNIT_TYPES')
     _need(fp, not both, f'[area] unit types {sorted(both)} are in both manual_unit_types and load_unit_types: a unit is either left alone or load')
     _need(fp, get(hydro, 'MODE') in hydro.MODES, f'[hydro] mode must be one of {hydro.MODES}, not {get(hydro, "MODE")!r}')
     lo, mid, hi = get(hydro, 'UNIT_MIN'), get(hydro, 'UNIT_TARGET'), get(hydro, 'UNIT_MAX')
     _need(fp, 0 < lo <= mid <= hi <= 1, f'[hydro] needs 0 < unit_min <= unit_target <= unit_max <= 1, not {lo}, {mid}, {hi}')
-    gen_types = set(get(area, 'GEN_TYPES'))
-    bad = {v for n in ('UNIT_GENTYPE', 'FUEL_GENTYPE') for v in get(area, n).values() if v is not None and v not in gen_types}
-    bad |= (get(area, 'CAPACITY_TYPES') | get(area, 'OFF_AT_ZERO_TYPES')) - gen_types
-    _need(fp, not bad, f'GenTypes {sorted(bad)} are not in [area] gen_types {get(area, "GEN_TYPES")}')
+    gen_types = set(get(case_tables, 'GEN_TYPES'))
+    bad = {v for n in ('UNIT_GENTYPE', 'FUEL_GENTYPE') for v in get(case_tables, n).values() if v is not None and v not in gen_types}
+    bad |= (get(area_gen, 'CAPACITY_TYPES') | get(area_gen, 'OFF_AT_ZERO_TYPES')) - gen_types
+    _need(fp, not bad, f'GenTypes {sorted(bad)} are not in [area] gen_types {get(case_tables, "GEN_TYPES")}')
 
 def load(fp: Path = DEFAULT_FP) -> dict:
     """
@@ -126,10 +138,10 @@ def load(fp: Path = DEFAULT_FP) -> dict:
             continue
         if section not in MODULES:
             raise ValueError(f'{fp}: unknown section [{section}]. Sections: run, {", ".join(MODULES)}')
-        module = MODULES[section]
         for key, value in values.items():
             if key not in SETTINGS[section]:
                 raise ValueError(f'{fp}: unknown setting [{section}] {key}')
+            module = home(section, key)
             name = key.upper()
             current = getattr(module, name)
             _check_type(fp, f'[{section}] {key}', current, value)

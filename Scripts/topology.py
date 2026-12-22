@@ -7,7 +7,8 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 import pandas as pd
-from . import area, prep, pw, scale
+from . import islands, pw, scale
+from .swing import SWING_ID, slack_buses, swing_epc
 
 # ------------------ Tuning thresholds ------------------
 TAP_THRESHOLD = 0.15            # Transformer taps / nominal kV further than this from 1.0 PU are reset to 1.0.
@@ -449,7 +450,7 @@ def epc_only_elements(gv: dict[str,pd.DataFrame], case: dict[str,pd.DataFrame]) 
 
 def compute_pw_targets(SimAuto: pw.SimAutoApi, gv_fp: Path, pw_fp: Path, dummy_bus_fp: Path) -> tuple[dict[str, pd.DataFrame], dict[str, Any]]:
     """
-    Returns (targets {'Gen': df, 'Load': df}, reports {'swing': area.swing_epc() of the main island's gens, 'epc_only':
+    Returns (targets {'Gen': df, 'Load': df}, reports {'swing': swing_epc() of the main island's gens, 'epc_only':
     epc_only_elements(): the EPC's Closed gens & loads which the case lacks}), taking the GridView EPC's gens & loads into
     the PWB case. See build_targets().
     """
@@ -458,14 +459,14 @@ def compute_pw_targets(SimAuto: pw.SimAutoApi, gv_fp: Path, pw_fp: Path, dummy_b
 
     pw.open_case(SimAuto, pw_fp)
     case = {table: pw.get_df(SimAuto, table, fields) for table, fields in TARGET_FIELDS.items()}
-    slack = prep.slack_buses(SimAuto)
-    islands = scale.seed_islands(SimAuto, slack)
+    slack = slack_buses(SimAuto)
+    island_by_bus = islands.seed_islands(SimAuto, slack)
     SimAuto.CloseCase()
 
     targets = build_targets(gv, case, slack)
-    scale.exclude_islands(targets, islands)     # Gens/loads outside the main island are turned off before scaling.
-    main_gen = case['Gen'][scale.island_reason(case['Gen'], islands) == '']    # A second island's slack has no goal.
-    return targets, {'swing': area.swing_epc(gv['Gen'], main_gen, slack), 'epc_only': epc_only_elements(gv, case)}
+    islands.exclude_islands(targets, island_by_bus)     # Gens/loads outside the main island are turned off before scaling.
+    main_gen = case['Gen'][islands.island_reason(case['Gen'], island_by_bus) == '']    # A second island's slack has no goal.
+    return targets, {'swing': swing_epc(gv['Gen'], main_gen, slack), 'epc_only': epc_only_elements(gv, case)}
 
 def build_targets(gv: dict[str,pd.DataFrame], case: dict[str,pd.DataFrame], swing_buses: Collection[int] = ()) -> dict[str,pd.DataFrame]:
     """
@@ -497,7 +498,7 @@ def build_targets(gv: dict[str,pd.DataFrame], case: dict[str,pd.DataFrame], swin
         targets[table] = df.set_index('ObjectID')
 
     gen_df = targets['Gen']
-    swing = (gen_df['ID'] == prep.SWING_ID) | gen_df['BusNum'].isin(swing_buses)
+    swing = (gen_df['ID'] == SWING_ID) | gen_df['BusNum'].isin(swing_buses)
     gen_df.loc[swing, 'Status_Target'] = 'Closed'
     scale.exclude(gen_df, swing, 'Swing Unit')
     return targets

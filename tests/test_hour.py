@@ -1,17 +1,18 @@
 """
 Tests for one area-mode hour under the shipped settings.toml values (copied here as text), and for the hour rules in
-create_case which nothing else pinned: its log, load check, final balance, case format, pvqv and gen pretest. Needs no PowerWorld.
+scale_hour which nothing else pinned: its log, load check, final balance, case format, pvqv and gen pretest. Needs no PowerWorld.
     python tests/test_hour.py      (all tests: python tests/run.py [name part])
 """
 import contextlib
+import dataclasses
 import io
 import tempfile
 from typing import Any
 from pathlib import Path
 import pandas as pd
-from helpers import gens, load_step_02, loads, saved_settings
+from helpers import gens, hour_files, loads, saved_settings
 from test_steps import CaseSimAuto, area_hour_case
-from Scripts import pw, scale, settings, area
+from Scripts import hour, pw, scale, settings, balance
 
 SHIPPED = '''
 [run]
@@ -51,15 +52,16 @@ def hour_tables(pump):
 def shipped_hour(folder, extra='', pump='MP', bad=()):
     """(sa, sheets) of one hour made with SHIPPED (+ `extra` settings text); `bad`: bus numbers, as text, which diverge."""
     pwb, epc = hour_tables(pump)
-    step = load_step_02(folder, 'area')
+    s, gv_fp, out_fp = hour_files(folder, 'area')
     fp = folder / 'shipped.toml'
     fp.write_text(SHIPPED + extra)
-    step.run = settings.load(fp)
+    run = settings.load(fp)
+    s = dataclasses.replace(s, **{k: run[k] for k in ('mode', 'case_format', 'pretest_gens', 'use_pvqv', 'balance_swing')})
     sa = CaseSimAuto({'h1.epc': epc, 'Prepared.pwb': pwb}, slack=[1])
     sa.bad, sa.islands, sa.losses = set(bad), {7: '2'}, {1: 30.0, 2: 10.0}
     with contextlib.redirect_stdout(io.StringIO()):
-        step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
-    return sa, pd.read_excel(step.out_dir / 'h1_Log.xlsx', sheet_name=None)
+        hour.scale_hour(sa, gv_fp, out_fp, s)
+    return sa, pd.read_excel(out_fp.parent / 'h1_Log.xlsx', sheet_name=None)
 
 def group(sheets, area_number, name) -> Any:
     """One row of the areas sheet."""
@@ -126,23 +128,23 @@ def test_an_island_unit_that_stays_on_is_left_out_of_the_ledger():
     assert group(sheets, 1, 'Thermal')['Not Reached MW'] == 0, sheets['areas']
     assert 'makeup' not in sheets['runs']['Run'].tolist(), sheets['runs']
 
-def run_hour(prepare=None, patch=None):
-    """(sa, step, sheets, printed) of test_steps.area_hour_case() with `prepare(step)` run first and `patch` = (object, name, value) set and restored."""
+def run_hour(prepare=None, patch=None, **changes):
+    """(sa, sheets, printed) of test_steps.area_hour_case() with `changes` to the settings, `prepare(settings)` run first and `patch` = (object, name, value) set and restored."""
     with saved_settings(), tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out:
-        step = load_step_02(Path(d), 'area')
+        s, gv_fp, out_fp = hour_files(Path(d), 'area', **changes)
         sa = area_hour_case()
         if prepare:
-            prepare(step)
+            prepare(s)
         saved = [(o, n, getattr(o, n)) for o, n, _ in patch or []]
         for o, n, v in patch or []:
             setattr(o, n, v)
         try:
-            step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
+            hour.scale_hour(sa, gv_fp, out_fp, s)
         finally:
             for o, n, v in saved:
                 setattr(o, n, v)
-        sheets = pd.read_excel(step.out_dir / 'h1_Log.xlsx', sheet_name=None)
-    return sa, step, sheets, out.getvalue()
+        sheets = pd.read_excel(out_fp.parent / 'h1_Log.xlsx', sheet_name=None)
+    return sa, sheets, out.getvalue()
 
 def test_step_02_scales_on_when_the_plan_log_cannot_be_written():
     real, calls = pw.write_excel, []
@@ -151,21 +153,21 @@ def test_step_02_scales_on_when_the_plan_log_cannot_be_written():
         if len(calls) == 1:
             raise PermissionError(fp)
         return real(fp, sheets)
-    sa, _, sheets, printed = run_hour(patch=[(pw, 'write_excel', locked)])
+    sa, sheets, printed = run_hour(patch=[(pw, 'write_excel', locked)])
     assert 'h1.pwb' in sa.saved and 'main' in sheets['runs']['Run'].tolist(), sheets['runs']
     assert 'WARNING: could not write h1_Log.xlsx' in printed, printed
 
 def test_step_02_scales_on_when_the_load_check_raises():
     def boom(*args):
         raise ValueError('no loads')
-    sa, _, sheets, printed = run_hour(patch=[(area, 'warn_unconverted_loads', boom)])
+    sa, sheets, printed = run_hour(patch=[(hour, 'warn_unconverted_loads', boom)])
     assert 'h1.pwb' in sa.saved and 'main' in sheets['runs']['Run'].tolist()
     assert 'could not check the loads' in printed, printed
 
 def test_step_02_keeps_the_hour_when_balance_swing_itself_raises():
     def boom(*args, **kwargs):
         raise RuntimeError('boom')
-    sa, _, sheets, printed = run_hour(patch=[(area, 'balance_swing', boom)])
+    sa, sheets, printed = run_hour(patch=[(balance, 'balance_swing', boom)])
     assert 'h1.pwb' in sa.saved and sheets['runs']['Run'].iloc[-1] == 'balance', sheets['runs']
     assert "failed: RuntimeError('boom')" in sheets['runs']['Note'].iloc[-1], sheets['runs']
     assert 'WARNING: final balance failed' in printed, printed
@@ -176,14 +178,11 @@ def test_step_02_saves_in_the_case_format_asked_for():
         def SaveCase(self, fp, case_format, overwrite):
             formats.append(case_format)
             return super().SaveCase(fp, case_format, overwrite)
-    def prepare(step):
-        step.run['case_format'] = 'PWB24'
     with saved_settings(), tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
-        step = load_step_02(Path(d), 'area')
-        prepare(step)
+        s, gv_fp, out_fp = hour_files(Path(d), 'area', case_format='PWB24')
         base = area_hour_case()
         sa = Recording(base.cases, slack=[99])
-        step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
+        hour.scale_hour(sa, gv_fp, out_fp, s)
     assert formats == ['PWB24'], formats
 
 def test_step_02_hands_pvqv_to_the_main_scaling_only():
@@ -191,17 +190,14 @@ def test_step_02_hands_pvqv_to_the_main_scaling_only():
     def spy(SimAuto, targets, pvqv=None, *args, **kwargs):
         given.append(pvqv is not None)
         return real(SimAuto, targets, None, *args, **kwargs)
-    def prepare(step):
-        step.run['use_pvqv'] = True
-        step.pvqv_fp.write_text('Number\n1\n')
-    run_hour(prepare, [(scale, 'iterate_to_gen_load_targets', spy)])
+    def prepare(s):
+        s.pvqv_fp.write_text('Number\n1\n')
+    run_hour(prepare, [(scale, 'iterate_to_gen_load_targets', spy)], use_pvqv=True)
     assert given[0] and len(given) >= 2 and not any(given[1:]), given      # The later ones are corrections.
 
 def test_step_02_excludes_gens_that_fail_their_pretest():
-    def prepare(step):
-        step.run['pretest_gens'] = True
     fake = lambda fp, df: df.assign(Success=[i != 'g1' for i in df.index])
-    _, _, sheets, _ = run_hour(prepare, [(scale, 'test_gen_targets_parallel', fake)])
+    _, sheets, _ = run_hour(patch=[(scale, 'test_gen_targets_parallel', fake)], pretest_gens=True)
     ex = sheets['exceptions']
     assert (ex[ex['ObjectID'] == 'g1']['Reason'] == 'main: Individual Gen Test Diverged').any(), ex
 

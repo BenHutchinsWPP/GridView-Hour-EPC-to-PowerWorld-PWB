@@ -9,22 +9,18 @@ With no arguments it runs the [run] steps (all three by default). `python pcm_to
 only. Parallel scaling is set in settings.toml only: [run] workers.
 mode = "area": per-area load and per-area & GenType generation (Scripts/area.py).
 mode = "topology": step 01 also makes the seed match the GridView topology (needs the EPCs); step 02 sets every gen &
-load to its own EPC value (topo.build_targets()).
+load to its own EPC value (topology.build_targets()).
 """
 import argparse
-import contextlib
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Sequence
 import json
-import multiprocessing as mp
-import multiprocessing.connection
-import os
-import re
 from pathlib import Path
 from typing import Any
 import traceback
 import numpy as np
 import pandas as pd
-from Scripts import area, hydro, prep, pw, scale, settings, topo
+from Scripts import hour, hour_log, hydro, parallel, prep, pw, settings, topology
+from Scripts.swing import slack_buses
 
 cur_dir = Path(__file__).parent
 
@@ -108,7 +104,7 @@ def write_prep_excel(fp: Path, sheets: dict[str, pd.DataFrame]) -> None:
 
 def prepare() -> None:
     stamp = prep_stamp()        # Before it runs: a seed changed meanwhile shows up as stale next time.
-    topology = run['mode'] == 'topology'
+    topo_mode = run['mode'] == 'topology'
     # First PowerWorld PWB. Topology mode: also the first GridView EPC (alphabetically), and all of them for XN loads.
     seed_fps = sorted(seed_dir.glob('*.pwb'))
     if len(seed_fps) == 0:
@@ -116,7 +112,7 @@ def prepare() -> None:
     seed_fp = seed_fps[0]
     print(f'PW Input: {str(seed_fp)}')
     gv_fps = sorted(gv_dir.glob('*.epc'))
-    if topology:
+    if topo_mode:
         if len(gv_fps) == 0:
             raise SystemExit(f'No GridView EPC found in {str(gv_dir)}')
         print(f'GV Input: {str(gv_fps[0])}')
@@ -143,27 +139,27 @@ def prepare() -> None:
                 raise SystemExit(f'The case did not solve after {step_name}, so it was rolled back. Fix that, or set create_giant_swing = false.')
         return result
 
-    if topology:
+    if topo_mode:
         print('create_dummy_bus_aux')
         pw.open_case(SimAuto, seed_fp)
-        topo.create_dummy_bus_aux(SimAuto, dummy_bus_fp)
+        topology.create_dummy_bus_aux(SimAuto, dummy_bus_fp)
 
         print('create_missing_elements')
-        topo.open_gv_case(SimAuto, gv_fps[0], dummy_bus_fp)
-        gv_case_dict = topo.get_case_data(SimAuto)
+        topology.open_gv_case(SimAuto, gv_fps[0], dummy_bus_fp)
+        gv_case_dict = topology.get_case_data(SimAuto)
         pw.open_case(SimAuto, seed_fp)
-        pw_case_dict = topo.get_case_data(SimAuto)
-        missing_dict = topo.create_missing_elements(SimAuto, gv_case_dict, pw_case_dict)
+        pw_case_dict = topology.get_case_data(SimAuto)
+        missing_dict = topology.create_missing_elements(SimAuto, gv_case_dict, pw_case_dict)
         write_prep_excel(created_elements_fp, missing_dict)
         save('create_missing_elements')
 
         print('fix_transformer_taps')
-        log['bad_transformer_tap'] = topo.fix_transformer_taps(SimAuto)
+        log['bad_transformer_tap'] = topology.fix_transformer_taps(SimAuto)
         save('fix_transformer_taps')
 
         print('set_branch_statuses')
-        pw_case_dict = topo.get_case_data(SimAuto)
-        [log['branch_st_targets'], log['branch_st_change_failed']] = topo.set_branch_statuses(SimAuto, gv_case_dict, pw_case_dict)
+        pw_case_dict = topology.get_case_data(SimAuto)
+        [log['branch_st_targets'], log['branch_st_change_failed']] = topology.set_branch_statuses(SimAuto, gv_case_dict, pw_case_dict)
         save('set_branch_statuses')
     else:
         pw.open_case(SimAuto, seed_fp)
@@ -200,16 +196,16 @@ def prepare() -> None:
             fault_df.to_csv(fault_fp, index=False)
             swing_bus = prep.max_fault_duty_bus(fault_df)
         elif swing_bus == 'slack':
-            swing_bus = prep.slack_buses(SimAuto)[0]
+            swing_bus = slack_buses(SimAuto)[0]
         print(f'create_giant_swing on bus {swing_bus}')
         log['swing'] = try_step('create_giant_swing()', lambda: prep.create_giant_swing(SimAuto, swing_bus), required=True)
     fp = save('create_giant_swing' if run['create_giant_swing'] else 'disable_area_agc')
 
-    if topology:
+    if topo_mode:
         print('create_distgen_XN_loads')
-        gv_load_df = topo.get_gv_loads(SimAuto, gv_fps, dummy_bus_fp)
+        gv_load_df = topology.get_gv_loads(SimAuto, gv_fps, dummy_bus_fp)
         pw.open_case(SimAuto, fp)
-        log['distgen_loads'] = try_step('create_distgen_XN_loads()', lambda: topo.create_distgen_XN_loads(SimAuto, gv_load_df))
+        log['distgen_loads'] = try_step('create_distgen_XN_loads()', lambda: topology.create_distgen_XN_loads(SimAuto, gv_load_df))
 
     pw.save_case(SimAuto, pw_fp, run['case_format'])
     prep_stamp_fp.write_text(json.dumps(stamp, indent=2), encoding='utf-8')
@@ -221,140 +217,10 @@ def prepare() -> None:
     SimAuto.CloseCase()
 
 # ================== Step 02: scale to each hour ==================
-def summary_line(hour: str, log: dict[str, pd.DataFrame]) -> str:
-    """The hour's one-line result, from the same `hours` row step 03 merges (_hour_row())."""
-    row = _hour_row(hour, log)
-    line = (f'{hour}: swing {row["Final Swing MW"]:.1f} MW; {row["Exceptions Gen/Load"]} exceptions; '
-            f'{row["Exceptions STATCOM"]} STATCOMs, {row["Exceptions Branch"]} branches opened')
-    if pd.notna(row['Worst Error MW']):        # Area mode: the areas sheet's worst |Error MW|.
-        line += f'; worst error area {row["Worst AreaNumber"]} {row["Worst Group"]} {row["Worst Error MW"]:.0f} MW'
-    return line
-
-def clear_dist_gen(SimAuto: pw.SimAutoApi, swing: Callable[[], float]) -> list[scale.Run]:
-    """
-    Safety net: GridView ignores distributed generation, so sets it Open & 0 on every load still carrying it. On a seed
-    converted by step 01 that finds only loads whose conversion (or dist gen clearing) diverged there. One solve-checked
-    edit, bisected if it diverges. The final balance (if balance_swing) takes up the MW. Returns a `distgen` run for the
-    runs sheet (none if nothing was left), whose Note names the loads which kept theirs.
-    """
-    left = area.dist_gen_cleanup(pw.get_df(SimAuto, 'Load', area.LOAD_FIELDS))
-    if not len(left):
-        return []
-    before = swing()
-    failed = pw.set_df_bisect(SimAuto, 'Load', left, ['BusNum', 'ID', 'DistStatus', 'DistMWInput', 'DistMvarInput'])
-    done = left.drop(index=failed)
-    kept = (f'{len(failed)} kept theirs (the case diverged without it): ' + ', '.join(left.loc[failed, 'ObjectID'].head(5))
-            + (' ...' if len(failed) > 5 else '')) if failed else ''
-    note = '; '.join(filter(None, [f'dist gen cleared on {len(done)} loads ({area.dist_gen_removed(done):,.0f} MW)', kept]))
-    print(note[0].upper() + note[1:] + '.')
-    return [scale.Run('distgen', before=before, after=swing(), note=note)]
-
-def create_case(SimAuto: pw.SimAutoApi, gv_fp: Path, out_fp: Path) -> str | None:
-    """Scales one hour. Returns its summary line (None if its log couldn't be built)."""
-    pw.print_opened = pw.print_solve_errors = False     # Quiet the three opens an hour (step 01 keeps the line).
-    area_mode = run['mode'] != 'topology'
-    if area_mode:
-        targets, reports = area.compute_targets(SimAuto, gv_fp, pw_fp)
-    else:
-        targets, reports = topo.compute_pw_targets(SimAuto, gv_fp, pw_fp, dummy_bus_fp)
-    pretest = []
-    if run['pretest_gens']:
-        gen_df = targets['Gen'] = scale.test_gen_targets_parallel(pw_fp, targets['Gen'])
-        # Exclude generation changes which do not solve successfully on their own.
-        scale.exclude(gen_df, ~gen_df['Success'], 'Individual Gen Test Diverged')
-        # Only for the plan written below: the main run's log lists these rows again, once scaling has run.
-        pretest = [scale.Run('pretest', {'gen': gen_df[~gen_df['Success']]})]
-    scale.report_gen_load_balance(targets)
-    pre_runs = []
-    if run['balance_swing']:
-        # Fold the targets' own imbalance in now, so the swing doesn't drift (and set off balances) as they scale.
-        losses = reports.get('area_loss')       # Area mode only.
-        loss_change = float((losses['Est. Loss MW'] - losses['Seed Loss MW']).sum()) if losses is not None else 0.0
-        if losses is not None and len(losses):
-            print(f'Losses: seed {losses["Seed Loss MW"].sum():,.0f} MW, estimated {losses["Est. Loss MW"].sum():,.0f} MW '
-                  f'at the target load (loss_exponent {area.LOSS_EXPONENT:g}).')
-        # The case's own slack gens whose key is in the EPC end at their EPC MW: the other gens make up their move.
-        swing_change = float((reports['swing']['Seed MW'] - reports['swing']['EPC MW']).sum())
-        moved = area.prebalance_targets(targets, loss_change, swing_change=swing_change)
-        if moved is not None:
-            pre_runs = [scale.Run('prebalance', moved=moved, note='targets moved before scaling')]
-    log_fp = out_dir / (gv_fp.stem + '_Log.xlsx')
-
-    def build_log(runs: list[scale.Run], final: dict[str, pd.DataFrame] | None, swing_buses: Collection[int] = (),
-                  exception_runs: Sequence[scale.Run] = (), final_loss: pd.Series | None = None) -> dict[str, pd.DataFrame]:
-        log = {'exceptions': scale.exceptions([*exception_runs, *runs], targets, final), 'runs': scale.runs_sheet(runs)}
-        if not area_mode:
-            log['epc_only'] = reports['epc_only']       # The EPC's gens and loads that are not in the case: not scaled.
-        if area_mode:
-            # Before scaling (final None) nothing has been reached or balanced yet: the plan alone.
-            scaled = targets if final is not None else None
-            log = {'areas': area.areas(final, reports, scaled, runs, swing_buses, final_loss), **log, 'shortfall': reports['shortfall'],
-                   'hydro': reports['hydro']}
-        return log
-
-    # The plan first, so that a failure during the hour's long scaling still leaves it.
-    try:
-        # Units left out as outside the main island, listed as the main run's log will list them.
-        islanded = scale.Run('main', {t.lower(): df[scale.is_island_reason(df['ExclusionReason'])] for t, df in targets.items()})
-        pw.write_excel(log_fp, build_log([], None, exception_runs=[*pretest, islanded]))
-    except Exception as e:     # Never lose the hour over its log.
-        print(f'WARNING: could not write {log_fp.name} (open in Excel?): {e!r}.')
-
-    pw.open_case(SimAuto, pw_fp)
-    scale.turn_off_islanded(SimAuto, targets)     # Everything outside the main island goes Open, before scaling.
-    try:        # An old Prepared.pwb: rerun step 01. Only a warning, so it never costs the hour.
-        area.warn_unconverted_loads(pw.get_df(SimAuto, 'Load', area.LOAD_FIELDS))
-    except Exception as e:
-        print(f'WARNING: could not check the loads for current/impedance/dist gen: {e!r}.')
-    pvqv = pd.read_csv(pvqv_fp) if run['use_pvqv'] else None
-    slack = prep.slack_buses(SimAuto)
-    swing = lambda: area.swing_mw(pw.get_df(SimAuto, 'Gen', area.GEN_FIELDS), slack)[0]
-    before = swing()
-    # Balance the swing whenever it drifts far during scaling, and again at the end.
-    after_step, midrun_runs = area.midrun_balancer(SimAuto, reports['swing']) if run['balance_swing'] else (None, [])
-    log = scale.iterate_to_gen_load_targets(SimAuto, targets, pvqv, after_step)
-    # Main last of the runs during scaling (its midrun balances happened inside it), so its After is where scaling left
-    # the swing; the final balance rounds follow. The last row's After is where the swing ended.
-    runs = [*pre_runs, *midrun_runs, scale.Run('main', log, before=before, after=swing())]
-    try:
-        runs += clear_dist_gen(SimAuto, swing)
-    except Exception as e:     # Never lose the hour over its dist gen: it stays on the loads which kept it.
-        print(f'WARNING: clearing dist gen failed: {e!r}. Carrying on without it.')
-        runs.append(scale.Run('distgen', note=f'failed: {e!r}'))
-    if area_mode and area.MAKEUP:
-        # What excluded units didn't reach goes onto their group's other units, before the final balance.
-        try:
-            runs += area.makeup(SimAuto, targets, nonconforming=reports['nonconforming'])
-        except Exception as e:     # Never lose the hour over its make-up: the final balance still runs.
-            print(f'WARNING: make-up failed: {e!r}. Carrying on without it.')
-            runs.append(scale.Run('makeup', note=f'failed: {e!r}'))
-    if run['balance_swing']:
-        try:
-            runs += area.balance_swing(SimAuto, targets, epc=reports['swing'])
-        except Exception as e:     # Last resort: balance_swing() keeps its own failed rounds; never lose the hour.
-            print(f'WARNING: final balance failed: {e!r}. Saving the case as it is.')
-            runs.append(scale.Run('balance', note=f'failed: {e!r}'))
-    # Read back from PowerWorld, so the log shows what the case holds rather than what the scaling meant to do.
-    final = area.read_case(SimAuto) if area_mode else {t: pw.get_df(SimAuto, t, f) for t, f in topo.TARGET_FIELDS.items()}
-    final_loss = area.area_losses(SimAuto) if area_mode else None      # The areas sheet's Final Loss MW.
-    swing_buses = prep.slack_buses(SimAuto)
-    if not pw.solve(SimAuto):
-        print('WARNING: the case does not solve at the end of scaling. Saved as it is.')
-        runs[-1].note = '; '.join(filter(None, [runs[-1].note, 'stopped: the case does not solve at the end']))     # Status 'check'.
-    # Save the case first: a log which can't be built or written (e.g. open in Excel) mustn't cost the solved hour.
-    pw.save_case(SimAuto, out_fp, run['case_format'])
-    summary = None
-    try:
-        log = build_log(runs, final, swing_buses, final_loss=final_loss)
-        summary = summary_line(gv_fp.stem, log)
-        print(summary)
-        pw.write_excel(log_fp, log)
-    except Exception as e:     # Never lose the hour over its log.
-        print(f'WARNING: could not write {log_fp.name} (open in Excel?): {e!r}. The case was saved; '
-              f'delete {out_fp.name} to rerun this hour with its log.')
-
-    SimAuto.CloseCase()
-    return summary
+def hour_settings() -> hour.HourSettings:
+    """From this run's settings and paths, read when called."""
+    return hour.HourSettings(mode=run['mode'], case_format=run['case_format'], pretest_gens=run['pretest_gens'], use_pvqv=run['use_pvqv'],
+                             balance_swing=run['balance_swing'], pw_fp=pw_fp, pvqv_fp=pvqv_fp, dummy_bus_fp=dummy_bus_fp)
 
 def check_inputs() -> None:
     """Stops with a clear message if step 01 didn't leave what this run's settings need."""
@@ -407,156 +273,20 @@ def scale_hours(workers: int = 1) -> None:
             print(f'WARNING: could not delete the old {log_fp.name} (open in Excel?): {e!r}. If this hour fails, step 03 still merges it.')
     workers = min(workers, len(todo))
     if workers > 1:
-        return _scale_hours_parallel(todo, workers)
+        return parallel.scale_hours(todo, workers, hour_settings(), out_dir)
     SimAuto = pw.connect()
     for n, (gv_fp, out_fp) in enumerate(todo, 1):
         print(f'=== {gv_fp.name} ({n} of {len(todo)}) ===')
         # Keep going with the remaining hours if one fails.
         try:
-            create_case(SimAuto, gv_fp, out_fp)
+            hour.scale_hour(SimAuto, gv_fp, out_fp, hour_settings())
         except Exception:
             print(f'FAILED: {gv_fp.name}')
             traceback.print_exc()
 
-# ------------------ Parallel: one process and PowerWorld instance per hour ------------------
-def _init_worker(workers: int) -> None:
-    """Runs in each worker process (which has re-imported this module, so the settings are loaded)."""
-    # pretest_gens starts its own PowerWorld instances: share the CPUs out between the hours running at once.
-    scale.MAX_WORKERS = max(1, (scale.MAX_WORKERS or os.cpu_count() or 1) // workers)
-
-def _scale_one(gv_fp: Path, out_fp: Path, console_fp: Path) -> tuple[str | None, str | None]:
-    """One hour in a worker, its console written to console_fp. Returns (summary line, error text)."""
-    with open(console_fp, 'w', encoding='utf-8', buffering=1) as f, contextlib.redirect_stdout(f), contextlib.redirect_stderr(f):
-        print(f'=== {gv_fp.name} ===')
-        try:
-            # Connected here, so a failed connect (e.g. no free SimAuto seat) costs this hour only.
-            return create_case(pw.connect(), gv_fp, out_fp), None
-        except Exception as e:
-            traceback.print_exc()
-            return None, repr(e)
-
-def _worker(gv_fp: Path, out_fp: Path, console_fp: Path, workers: int, conn: multiprocessing.connection.Connection) -> None:
-    """A worker process: one hour, its result sent back on conn."""
-    _init_worker(workers)
-    conn.send(_scale_one(gv_fp, out_fp, console_fp))
-    conn.close()
-
-_MAIN_STEP = re.compile(r'^Main scaling: \d+ -> (\d+) of (\d+)')
-_MIDRUN = re.compile(r'\(main scaling at (\d+) of (\d+)\)')
-_ANY_STEP = re.compile(r'^([^:]+?)(?: \(main scaling at [^)]*\))?: \d+ -> \d+ of \d+')
-MAIN_SHARE = 95         # The progress bar counts an hour's main scaling as 95 of its 100; the runs after it, the rest.
-
-def hour_progress(console_fp: Path) -> tuple[int, str]:
-    """
-    (0..MAIN_SHARE, what it is doing) for a running hour, from the end of its console: how far its main scaling has
-    got, and the label of its latest scaling step (e.g. 'Main scaling', 'Balance 2', 'Final balance 1').
-    """
-    try:
-        with open(console_fp, 'rb') as f:
-            f.seek(0, os.SEEK_END)
-            f.seek(max(0, f.tell() - 16384))
-            lines = f.read().decode('utf-8', 'replace').splitlines()
-    except OSError:
-        return 0, 'starting'
-    stage = next((m[1] for line in reversed(lines) if (m := _ANY_STEP.match(line))), 'planning')
-    for line in reversed(lines):
-        if line.startswith('Main scaling: done'):
-            return MAIN_SHARE, stage
-        if (m := _MAIN_STEP.match(line) or _MIDRUN.search(line)):
-            return MAIN_SHARE * int(m[1]) // int(m[2]), stage
-    return 0, stage
-
-def _scale_hours_parallel(todo: list[tuple[Path, Path]], workers: int) -> None:
-    """
-    Each hour in a process of its own (spawn, as on Windows: it re-imports this module) with its own PowerWorld, at most
-    `workers` at once. A process which dies (e.g. PowerWorld takes it down) costs only its own hour. A progress bar
-    (tqdm) counts 100 per hour, moving with each running hour's main scaling, and shows what each is doing.
-    """
-    from tqdm import tqdm
-    print(f'Scaling {len(todo)} hours, {workers} at a time. Each hour\'s console: {out_dir / "<hour>_Console.txt"}')
-    ctx = mp.get_context('spawn')
-    pending, running, n, failed = list(todo), {}, 0, 0
-    seen: dict[str, int] = {}       # Hour -> its progress so far (never goes back on the bar).
-    with tqdm(total=100 * len(todo), unit='%', dynamic_ncols=True, smoothing=0.05,
-              bar_format='{percentage:3.0f}% |{bar}| {elapsed}<{remaining} {desc}') as bar:
-        def redraw() -> None:
-            hours = []
-            for _, _, gv_fp, console_fp in running.values():
-                progress, stage = hour_progress(console_fp)
-                seen[gv_fp.stem] = max(seen.get(gv_fp.stem, 0), progress)
-                hours.append(f'{gv_fp.stem} {stage} {progress}%')
-            bar.update(100 * n + sum(seen[gv.stem] for _, _, gv, _ in running.values()) - bar.n)
-            bar.set_description_str(f'{n}/{len(todo)} done' + (f', {failed} failed' if failed else '') + ' | ' + ' | '.join(hours))
-
-        while pending or running:
-            while pending and len(running) < workers:
-                gv_fp, out_fp = pending.pop(0)
-                console_fp = out_dir / (gv_fp.stem + '_Console.txt')
-                recv, send = ctx.Pipe(duplex=False)
-                p = ctx.Process(target=_worker, args=(gv_fp, out_fp, console_fp, workers, send))
-                p.start()
-                send.close()        # The child's end: recv then sees EOF if the child dies without sending.
-                running[p.sentinel] = (p, recv, gv_fp, console_fp)
-            for sentinel in multiprocessing.connection.wait(list(running), timeout=2.0):
-                p, recv, gv_fp, _ = running.pop(sentinel)
-                try:
-                    summary, error = recv.recv()
-                except EOFError:
-                    summary, error = None, None
-                p.join()
-                recv.close()
-                n += 1
-                seen.pop(gv_fp.stem, None)
-                if error is None and summary is None and p.exitcode != 0:
-                    error = f'its process died (exit code {p.exitcode})'
-                if error:
-                    failed += 1
-                    bar.write(f'[{n}/{len(todo)}] FAILED: {gv_fp.name}: {error} (see {gv_fp.stem}_Console.txt)')
-                else:
-                    bar.write(f'[{n}/{len(todo)}] {summary or gv_fp.stem + ": done (no log, see its console)"}')
-            redraw()
-
 # ================== Step 03: merge the hour logs ==================
 EXCEL_MAX_ROWS = 1_048_576
 MERGED_SHEETS = ['areas', 'exceptions', 'runs', 'shortfall', 'hydro', 'epc_only']   # Fixed sheet names written by step 02 (topology mode: no areas, shortfall, hydro; area mode: no epc_only).
-HOUR_COLUMNS = ['Hour', 'Status', 'Final Swing MW', 'Unmet MW', 'Not Reached MW', 'Make-up MW', 'Balance MW', 'Worst Error MW', 'Worst AreaNumber',
-                'Worst Group', 'Exceptions Gen/Load', 'Exceptions STATCOM', 'Exceptions Branch']
-
-def _hour_row(hour: str, sheets: dict[str, pd.DataFrame]) -> dict:
-    """One `hours` row from one hour's sheets (missing or empty sheets give blanks, or 0 for counts)."""
-    row: dict[str, object] = dict.fromkeys(HOUR_COLUMNS, np.nan)
-    row['Hour'] = hour
-    runs = sheets.get('runs')
-    # Step 02 writes the plan's log before scaling: without a `main` run the hour failed or never finished, and the
-    # columns below are the plan's (or blank), not a result.
-    if runs is None or 'Run' not in runs or not (runs['Run'] == 'main').any():
-        row['Status'] = 'incomplete'
-    else:       # Scaled, but a later run (make-up, dist gen, a balance) failed or stopped: the swing may be off its goal.
-        notes = runs['Note'].astype(str) if 'Note' in runs else pd.Series(dtype=str)
-        row['Status'] = 'check' if notes.str.contains(r'(?:^|; )(?:failed|stopped)').any() else 'ok'
-    # Near 0 with a giant swing; with the case's own slack, its end MW (its goal is its EPC MW, or within its limits).
-    row['Final Swing MW'] = runs['Swing MW After'].iloc[-1] if runs is not None and len(runs) else np.nan
-    areas = sheets.get('areas')
-    if areas is not None and len(areas):
-        for col in ('Unmet MW', 'Not Reached MW', 'Make-up MW'):
-            # Unmet: what groups' own units couldn't take; Make-up covers some of it (and Not Reached) within each area.
-            row[col] = areas[col].sum() if col in areas else np.nan      # Make-up MW: not in older logs.
-        row['Balance MW'] = areas.loc[areas['Group'] != 'Load', 'Balance MW'].sum()     # Balancing moves gens only.
-        err = areas['Error MW'].abs()
-        if err.notna().any():
-            worst = areas.iloc[int(np.nanargmax(err.to_numpy()))]
-            row['Worst Error MW'] = worst['Error MW']
-            row['Worst AreaNumber'] = worst['AreaNumber']
-            row['Worst Group'] = worst['Group']
-    exc = sheets.get('exceptions')
-    if exc is not None and len(exc):
-        row['Exceptions Gen/Load'] = int(exc['Table'].isin(['Gen', 'Load']).sum())
-        row['Exceptions STATCOM'] = int(((exc['Table'] == 'STATCOM') & (exc['Final Status'] == 'Closed')).sum())     # Not those rolled back.
-        row['Exceptions Branch'] = int((exc['Table'] == 'Branch').sum())
-    else:
-        row['Exceptions Gen/Load'] = row['Exceptions STATCOM'] = row['Exceptions Branch'] = 0
-    return row
-
 def merge(out_dir: Path = out_dir) -> Path:
     """
     Merges every <hour>_Log.xlsx in out_dir. Returns the workbook path ('03 Merge Reports.xlsx', beside out_dir).
@@ -577,7 +307,7 @@ def merge(out_dir: Path = out_dir) -> Path:
     for file in files:
         hour = file.stem[:-len('_Log')]
         sheets = pd.read_excel(file, sheet_name=None)
-        hour_rows.append(_hour_row(hour, sheets))
+        hour_rows.append(hour_log.hour_row(hour, sheets))
         for name in MERGED_SHEETS:
             df = sheets.get(name)
             if df is None or df.empty:
@@ -585,9 +315,9 @@ def merge(out_dir: Path = out_dir) -> Path:
             df.insert(0, 'Hour', hour)
             frames[name].append(df)
 
-    hour_rows += [{**dict.fromkeys(HOUR_COLUMNS, np.nan), 'Hour': hour, 'Status': 'no log'} for hour in no_log]
+    hour_rows += [{**dict.fromkeys(hour_log.HOUR_COLUMNS, np.nan), 'Hour': hour, 'Status': 'no log'} for hour in no_log]
     hour_rows.sort(key=lambda row: row['Hour'])
-    out: dict[str, pd.DataFrame] = {'hours': pd.DataFrame(hour_rows, columns=HOUR_COLUMNS)}
+    out: dict[str, pd.DataFrame] = {'hours': pd.DataFrame(hour_rows, columns=hour_log.HOUR_COLUMNS)}
     for name in MERGED_SHEETS:
         if not frames[name]:
             out[name] = pd.DataFrame(columns=['Hour'])

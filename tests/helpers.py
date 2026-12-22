@@ -1,13 +1,14 @@
 """Shared fakes, table builders and settings helpers for the tests (not tests themselves)."""
 import sys
 import importlib.util
+import dataclasses
 from typing import Any
 from contextlib import contextmanager
 from pathlib import Path
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from Scripts import pw, scale, settings
+from Scripts import hour, pw, scale, settings
 
 # Field types by table, as PowerWorld's GetFieldList reports them: the types the code's field lists used to declare.
 # A location-suffixed field (e.g. 'BusIsStarBus:1') is listed by its base name.
@@ -234,11 +235,25 @@ def saved_settings():
         pw.print_opened, pw.print_solve_errors = prints
 
 def module_settings():
-    return {(m, k): v for m in settings.MODULES.values() for k, v in vars(m).items() if k.isupper()}
+    return {(m, k): v for m in {*settings.MODULES.values(), *settings.HOMES.values()} for k, v in vars(m).items() if k.isupper()}
 
 def restore_settings(saved):
     for (m, k), v in saved.items():
         setattr(m, k, v)
+
+def hour_files(folder: Path, mode: str = 'area', **changes) -> tuple[hour.HourSettings, Path, Path]:
+    """The folders of one hour in `folder` (HourEPCs/h1.epc, Output/, Prepared.pwb), and its settings: RUN_DEFAULTS in `mode`, with `changes`."""
+    gv_fp, out_fp = folder / 'HourEPCs' / 'h1.epc', folder / 'Output' / 'h1.pwb'
+    pw_fp = folder / 'Prepared.pwb'
+    for d in (gv_fp.parent, out_fp.parent):
+        d.mkdir()
+    for fp in (pw_fp, gv_fp):
+        fp.write_text('')
+    assert set(changes) <= set(settings.RUN_DEFAULTS), changes     # A misspelt setting must not pass unseen.
+    run = {**settings.RUN_DEFAULTS, 'mode': mode, **changes}
+    s = hour.HourSettings(**{f.name: run[f.name] for f in dataclasses.fields(hour.HourSettings) if f.name in run},
+                          pw_fp=pw_fp, pvqv_fp=folder / 'pvqv.csv', dummy_bus_fp=folder / 'DummyBus.aux')
+    return s, gv_fp, out_fp
 
 def load_step_02(folder: Path, mode: str) -> Any:
     """A fresh pcm_to_pf.py, pointed at `folder`. SimAuto isn't connected: no win32com needed."""
@@ -249,11 +264,8 @@ def load_step_02(folder: Path, mode: str) -> Any:
     spec.loader.exec_module(step)           # Loads settings.toml: the owner's choices must not reach the tests.
     restore_settings(saved)
     step.run = dict(settings.RUN_DEFAULTS, mode=mode)
-    step.gv_dir, step.out_dir = folder / 'HourEPCs', folder / 'Output'
-    step.pw_fp, step.pvqv_fp, step.dummy_bus_fp = folder / 'Prepared.pwb', folder / 'pvqv.csv', folder / 'DummyBus.aux'
+    s, gv_fp, out_fp = hour_files(folder, mode)
+    step.gv_dir, step.out_dir = gv_fp.parent, out_fp.parent
+    step.pw_fp, step.pvqv_fp, step.dummy_bus_fp = s.pw_fp, s.pvqv_fp, s.dummy_bus_fp
     step.seed_dir, step.prep_stamp_fp = folder / 'Seed', folder / 'Prepared_Settings.json'
-    for d in (step.gv_dir, step.out_dir):
-        d.mkdir()
-    for fp in (step.pw_fp, step.gv_dir / 'h1.epc'):
-        fp.write_text('')
     return step
