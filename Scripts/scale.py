@@ -11,6 +11,7 @@ Gens and loads are handled by the same code. Their working tables ("targets") ar
     ExclusionReason  '' while the row is scaled or held. Otherwise, why it was excluded for good.
 """
 from collections.abc import Callable, Collection, Iterable, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 import multiprocessing as mp
@@ -103,12 +104,13 @@ def test_gen_targets_parallel(pw_fp: Path, gen_df: pd.DataFrame) -> pd.DataFrame
     """
     Taking a set of target MW & Status values for generators, tests to see if each one will solve individually.
     """
-    num_workers = max(1, min(MAX_WORKERS or mp.cpu_count(), len(gen_df)))
+    num_workers = max(1, min(MAX_WORKERS or mp.cpu_count(), len(gen_df), 61))    # Windows' pools refuse more than 61 workers.
     df_splits = [gen_df.iloc[i::num_workers] for i in range(num_workers)]
 
     # Run in parallel:
-    with mp.Pool(processes=num_workers) as pool:
-        results = pool.starmap(test_gen_targets, [(pw_fp, part) for part in df_splits])
+    # (A pool would wait forever if PowerWorld killed a worker; the executor raises BrokenProcessPool, failing only this hour.)
+    with ProcessPoolExecutor(max_workers=num_workers) as pool:
+        results = list(pool.map(test_gen_targets, [pw_fp] * num_workers, df_splits))
 
     # Run in series (for debugging):
     # results = [test_gen_targets(pw_fp, part) for part in df_splits]

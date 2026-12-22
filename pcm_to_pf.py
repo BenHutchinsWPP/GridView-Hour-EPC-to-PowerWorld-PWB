@@ -99,6 +99,13 @@ def prepare_if_needed() -> None:
                   'them: delete them to rescale.')
     prepare()
 
+def write_prep_excel(fp: Path, sheets: dict[str, pd.DataFrame]) -> None:
+    """Step 01's side logs: a workbook left open in Excel only costs a warning, never the run."""
+    try:
+        pw.write_excel(fp, sheets)
+    except Exception as e:
+        print(f'WARNING: could not write {fp.name} (open in Excel?): {e!r}. Carrying on without it.')
+
 def prepare() -> None:
     stamp = prep_stamp()        # Before it runs: a seed changed meanwhile shows up as stale next time.
     topology = run['mode'] == 'topology'
@@ -147,7 +154,7 @@ def prepare() -> None:
         pw.open_case(SimAuto, seed_fp)
         pw_case_dict = topo.get_case_data(SimAuto)
         missing_dict = topo.create_missing_elements(SimAuto, gv_case_dict, pw_case_dict)
-        pw.write_excel(created_elements_fp, missing_dict)
+        write_prep_excel(created_elements_fp, missing_dict)
         save('create_missing_elements')
 
         print('fix_transformer_taps')
@@ -209,7 +216,7 @@ def prepare() -> None:
 
     print('Writing log.')
     if log:
-        pw.write_excel(prep_log_fp, log)
+        write_prep_excel(prep_log_fp, log)
 
     SimAuto.CloseCase()
 
@@ -276,6 +283,8 @@ def create_case(SimAuto: pw.SimAutoApi, gv_fp: Path, out_fp: Path) -> str | None
     def build_log(runs: list[scale.Run], final: dict[str, pd.DataFrame] | None, swing_buses: Collection[int] = (),
                   exception_runs: Sequence[scale.Run] = (), final_loss: pd.Series | None = None) -> dict[str, pd.DataFrame]:
         log = {'exceptions': scale.exceptions([*exception_runs, *runs], targets, final), 'runs': scale.runs_sheet(runs)}
+        if not area_mode:
+            log['epc_only'] = reports['epc_only']       # The EPC's gens and loads that are not in the case: not scaled.
         if area_mode:
             # Before scaling (final None) nothing has been reached or balanced yet: the plan alone.
             scaled = targets if final is not None else None
@@ -331,6 +340,7 @@ def create_case(SimAuto: pw.SimAutoApi, gv_fp: Path, out_fp: Path) -> str | None
     swing_buses = prep.slack_buses(SimAuto)
     if not pw.solve(SimAuto):
         print('WARNING: the case does not solve at the end of scaling. Saved as it is.')
+        runs[-1].note = '; '.join(filter(None, [runs[-1].note, 'stopped: the case does not solve at the end']))     # Status 'check'.
     # Save the case first: a log which can't be built or written (e.g. open in Excel) mustn't cost the solved hour.
     pw.save_case(SimAuto, out_fp, run['case_format'])
     summary = None
@@ -388,6 +398,13 @@ def scale_hours(workers: int = 1) -> None:
         print('No hours to scale.')
         return
     out_dir.mkdir(exist_ok=True)
+    # Before any hour connects or starts: an earlier run's log must not stand in for an hour which fails before its plan is written.
+    for gv_fp, _ in todo:
+        log_fp = out_dir / (gv_fp.stem + '_Log.xlsx')
+        try:
+            log_fp.unlink(missing_ok=True)
+        except OSError as e:
+            print(f'WARNING: could not delete the old {log_fp.name} (open in Excel?): {e!r}. If this hour fails, step 03 still merges it.')
     workers = min(workers, len(todo))
     if workers > 1:
         return _scale_hours_parallel(todo, workers)
@@ -501,7 +518,7 @@ def _scale_hours_parallel(todo: list[tuple[Path, Path]], workers: int) -> None:
 
 # ================== Step 03: merge the hour logs ==================
 EXCEL_MAX_ROWS = 1_048_576
-MERGED_SHEETS = ['areas', 'exceptions', 'runs', 'shortfall', 'hydro']   # Fixed sheet names written by step 02 (topology mode: no areas, shortfall, hydro).
+MERGED_SHEETS = ['areas', 'exceptions', 'runs', 'shortfall', 'hydro', 'epc_only']   # Fixed sheet names written by step 02 (topology mode: no areas, shortfall, hydro; area mode: no epc_only).
 HOUR_COLUMNS = ['Hour', 'Status', 'Final Swing MW', 'Unmet MW', 'Not Reached MW', 'Make-up MW', 'Balance MW', 'Worst Error MW', 'Worst AreaNumber',
                 'Worst Group', 'Exceptions Gen/Load', 'Exceptions STATCOM', 'Exceptions Branch']
 
@@ -534,7 +551,7 @@ def _hour_row(hour: str, sheets: dict[str, pd.DataFrame]) -> dict:
     exc = sheets.get('exceptions')
     if exc is not None and len(exc):
         row['Exceptions Gen/Load'] = int(exc['Table'].isin(['Gen', 'Load']).sum())
-        row['Exceptions STATCOM'] = int((exc['Table'] == 'STATCOM').sum())
+        row['Exceptions STATCOM'] = int(((exc['Table'] == 'STATCOM') & (exc['Final Status'] == 'Closed')).sum())     # Not those rolled back.
         row['Exceptions Branch'] = int((exc['Table'] == 'Branch').sum())
     else:
         row['Exceptions Gen/Load'] = row['Exceptions STATCOM'] = row['Exceptions Branch'] = 0
@@ -543,14 +560,16 @@ def _hour_row(hour: str, sheets: dict[str, pd.DataFrame]) -> dict:
 def merge(out_dir: Path = out_dir) -> Path:
     """
     Merges every <hour>_Log.xlsx in out_dir. Returns the workbook path ('03 Merge Reports.xlsx', beside out_dir).
-    Sheets: `hours` (one row per hour; Status 'incomplete' = no `main` run in its log: the hour's areas rows are still
+    Sheets: `hours` (one row per hour, and per EPC in gv_dir with no log: Status 'no log'; Status 'incomplete' = no `main` run in its log: the hour's areas rows are still
     merged, but show the plan; 'check' = scaled, but a later run failed or stopped, so the swing may be off its goal),
     then each of MERGED_SHEETS with an Hour column first. A merged sheet over Excel's row limit is written as a CSV
     beside the workbook instead, and printed.
     """
     files = sorted(f for f in Path(out_dir).glob('*_Log.xlsx') if not f.name.startswith('~$'))  # Not Excel's lock files.
-    if not files:
-        raise SystemExit(f'No *_Log.xlsx files found in {out_dir}')
+    hours_with_log = {f.name[:-len('_Log.xlsx')] for f in files}
+    no_log = sorted(fp.stem for fp in gv_dir.glob('*.epc') if fp.stem not in hours_with_log)   # Failed early, or not run yet.
+    if not files and not no_log:
+        raise SystemExit(f'No *_Log.xlsx files found in {out_dir}, and no EPCs in {gv_dir}')
     target_fp = Path(out_dir).parent / '03 Merge Reports.xlsx'
 
     frames: dict[str, list[pd.DataFrame]] = {name: [] for name in MERGED_SHEETS}
@@ -566,6 +585,8 @@ def merge(out_dir: Path = out_dir) -> Path:
             df.insert(0, 'Hour', hour)
             frames[name].append(df)
 
+    hour_rows += [{**dict.fromkeys(HOUR_COLUMNS, np.nan), 'Hour': hour, 'Status': 'no log'} for hour in no_log]
+    hour_rows.sort(key=lambda row: row['Hour'])
     out: dict[str, pd.DataFrame] = {'hours': pd.DataFrame(hour_rows, columns=HOUR_COLUMNS)}
     for name in MERGED_SHEETS:
         if not frames[name]:

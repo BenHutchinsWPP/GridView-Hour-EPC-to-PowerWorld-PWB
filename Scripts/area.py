@@ -202,6 +202,8 @@ def nonconforming_targets(epc_load: pd.DataFrame, case_load: pd.DataFrame) -> pd
     df['Nonconforming'] = True
     return df.set_index('ObjectID')
 
+LOAD_FACTOR_WARNING = 5.0       # Warn where an area's loads of one sign are scaled up by more than this (and by over 10 MW).
+
 def load_targets(epc_load: pd.DataFrame, case_load: pd.DataFrame, no_mvar: Collection[str] = ()) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     Returns (targets, area report). targets holds the case's Closed loads. Open loads aren't scaled.
@@ -256,6 +258,15 @@ def load_targets(epc_load: pd.DataFrame, case_load: pd.DataFrame, no_mvar: Colle
         'EPC-only MW': epc[~epc['ObjectID'].isin(case_load['ObjectID'])].groupby('AreaNumber')['P'].sum(),
         'EPC-only Netted MW': epc['P'].where(epc_only_negative(epc, case_load, 'P'), 0.0).groupby(epc['AreaNumber']).sum(),
     }).fillna(0.0)
+    # Each sign of an area is scaled by one factor, with no limit: a tiny basis given a big target ends up carrying it all.
+    steep = []
+    for sign, name in ((1, 'positive'), (-1, 'negative')):
+        basis = (df['Basis MW'] * sign).clip(lower=0).groupby(df['AreaNumber']).sum()
+        want = (tgt[f'MW {"+" if sign > 0 else "-"}'] * sign).clip(lower=0).reindex(basis.index).fillna(0.0)
+        steep += [f'area {a} {name} {basis[a]:,.1f} -> {want[a]:,.1f} MW ({want[a] / basis[a]:.0f}x)'
+                  for a in basis.index[(basis > 0) & (want > LOAD_FACTOR_WARNING * basis) & (want - basis > 10)]]
+    if steep:
+        print(f'WARNING: loads scaled up by over {LOAD_FACTOR_WARNING:g}x to reach the EPC total, so a few loads may carry it all: ' + '; '.join(steep) + '.')
     report['Unmet MW'] = report['Target MW'] - report['Planned MW']
     report['Unmet Mvar'] = report['Target Mvar'] - report['Planned Mvar']
     for c in tgt:
@@ -674,7 +685,8 @@ def shortfall(epc_gen: pd.DataFrame, case_gen: pd.DataFrame, gen_report: pd.Data
         e = epc[(epc['AreaNumber'] == a) & (epc['GenType'] == t)].sort_values('MW', ascending=False, key=abs)
         c = case[(case['AreaNumber'] == a) & (case['GenType'] == t)].sort_values('MWMax', ascending=False)
         # Keys in both on the same row, then the rest of each side in order.
-        both = [k for k in e['ObjectID'] if k in set(c['ObjectID'])]
+        in_case = set(c['ObjectID'])
+        both = [k for k in e['ObjectID'] if k in in_case]
         e_ids = both + [k for k in e['ObjectID'] if k not in both]
         c_ids = both + [k for k in c['ObjectID'] if k not in both]
         n = max(len(e_ids), len(c_ids), 1)

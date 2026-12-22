@@ -785,12 +785,6 @@ def test_prebalance_moves_by_the_one_to_one_loads_change():
     assert moved is not None and targets['Gen'].loc['g1', 'MWSetPoint_Target'] == 400.0
     assert targets['Load'].loc['ss', 'SMW_Target'] == 150.0 and targets['Load'].loc['l1', 'SMW_Target'] == 200.0
 
-if __name__ == '__main__':
-    tests = [f for name, f in dict(globals()).items() if name.startswith('test_')]
-    for test in tests:
-        test()
-    print(f'{len(tests)} tests passed.')
-
 def test_shortfall_sheet_lists_epc_and_pwb_gens_side_by_side():
     # Area 1: 1000 MW of EPC wind, no PWB wind (flagged first). Solar: 400 MW asked, the PWB's s1 + s2 take 150 (short
     # 250). s1 is in both cases: on one row. Area 2: Hydro 50 MW short, under the 100 MW threshold: not listed.
@@ -844,3 +838,24 @@ def test_pwb_gen_types_blank_codes_dont_trip_the_unknown_stop_and_open_gens_dont
         _, reports = area.build_targets({'Load': loads([]), 'Gen': epc}, {'Load': loads([]), 'Gen': case})
     assert reports['area_gen'].set_index('GenType')['Target MW']['Unknown'] == 500
     assert '(1 Closed change GenType, 500 MW; biggest: t1 Thermal -> Unknown (500 MW))' in out.getvalue()   # o1 (Open) not counted.
+
+def test_load_targets_warns_when_an_area_is_scaled_up_steeply():
+    case = loads([('a1', 1, 'Closed', 0.5, 0.0, 0.0, 0.0), ('b1', 2, 'Closed', 100.0, 0.0, 0.0, 0.0), ('c1', 3, 'Closed', 1.0, 0.0, 0.0, 0.0),
+                  ('d1', 4, 'Closed', 100.0, 0.0, 0.0, 0.0)]).assign(AreaNumber=[1, 2, 3, 4])
+    def run(epc_mw):
+        epc = loads([(k, a, 'Closed', mw, 0.0, 0.0, 0.0) for (k, a), mw in zip([('x1', 1), ('x2', 2), ('x3', 3), ('x4', 4)], epc_mw)])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            df, _ = area.load_targets(epc, case)
+        return out.getvalue(), df
+    # Area 1: 0.5 -> 500 MW (1000x, +499.5): warns. Area 2: 100 -> 300 (3x): fine. Area 3: 1 -> 8 (8x, rise 7 MW): fine.
+    text, df = run([500.0, 300.0, 8.0, 100.0])
+    assert text.count('WARNING') == 1 and 'area 1 positive' in text and 'area 2' not in text and 'area 3' not in text and 'area 4' not in text
+    assert df['SMW_Target'].to_dict() == {'a1': 500.0, 'b1': 300.0, 'c1': 8.0, 'd1': 100.0}     # Targets are unchanged.
+    assert run([0.5, 300.0, 1.0, 100.0])[0] == ''
+
+if __name__ == '__main__':
+    tests = [f for name, f in dict(globals()).items() if name.startswith('test_')]
+    for test in tests:
+        test()
+    print(f'{len(tests)} tests passed.')

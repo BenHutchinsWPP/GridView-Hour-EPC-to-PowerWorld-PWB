@@ -424,10 +424,34 @@ TARGET_FIELDS = {
     for table in scale.STATUS
 }
 
+EPC_ONLY_COLUMNS = ['Table', 'ObjectID', 'BusNum', 'BusName', 'ID', 'MW']
+
+def epc_only_elements(gv: dict[str,pd.DataFrame], case: dict[str,pd.DataFrame]) -> pd.DataFrame:
+    """
+    The EPC's Closed gens and loads whose ObjectID is not in the case (build_targets() has nothing to put them on, so they
+    drop out of the targets), as EPC_ONLY_COLUMNS rows: gens (MW = MWSetPoint) before loads (MW = SMW, GridView's constant
+    power), biggest |MW| first. Elements carrying nothing (gen at 0 MW, load at 0 MW and 0 Mvar) are left out. Warns when any.
+    """
+    frames = []
+    for table, mw, zero in (('Gen', 'MWSetPoint', ['MWSetPoint']), ('Load', 'SMW', ['SMW', 'SMvar'])):
+        df = missing_rows(gv[table], case[table])
+        df = df[(df['Status'] == 'Closed') & (df[zero].fillna(0.0) != 0).any(axis=1)]
+        df = df.assign(Table=table, MW=df[mw].fillna(0.0))
+        frames.append(df.sort_values('MW', ascending=False, key=abs, kind='stable')[EPC_ONLY_COLUMNS])
+    out = pd.concat(frames, ignore_index=True)
+    if len(out):
+        parts = []
+        for table, g in out.groupby('Table', sort=False):
+            names = ', '.join(f'{r.BusName.strip() if isinstance(r.BusName, str) else r.BusNum} {r.ID}' for r in g.head(3).itertuples())
+            parts.append(f'{len(g)} {table.lower()}{"s" if len(g) > 1 else ""} {g["MW"].sum():,.1f} MW net (e.g. {names})')
+        print(f'WARNING: the EPC has Closed elements which the case lacks, left out of the targets: {"; ".join(parts)}.')
+    return out
+
 def compute_pw_targets(SimAuto: pw.SimAutoApi, gv_fp: Path, pw_fp: Path, dummy_bus_fp: Path) -> tuple[dict[str, pd.DataFrame], dict[str, Any]]:
     """
-    Returns (targets {'Gen': df, 'Load': df}, reports {'swing': area.swing_epc() of the main island's gens}), taking the
-    GridView EPC's gens & loads into the PWB case. See build_targets().
+    Returns (targets {'Gen': df, 'Load': df}, reports {'swing': area.swing_epc() of the main island's gens, 'epc_only':
+    epc_only_elements(): the EPC's Closed gens & loads which the case lacks}), taking the GridView EPC's gens & loads into
+    the PWB case. See build_targets().
     """
     open_gv_case(SimAuto, gv_fp, dummy_bus_fp)
     gv = {table: pw.get_df(SimAuto, table, fields) for table, fields in TARGET_FIELDS.items()}
@@ -441,7 +465,7 @@ def compute_pw_targets(SimAuto: pw.SimAutoApi, gv_fp: Path, pw_fp: Path, dummy_b
     targets = build_targets(gv, case, slack)
     scale.exclude_islands(targets, islands)     # Gens/loads outside the main island are turned off before scaling.
     main_gen = case['Gen'][scale.island_reason(case['Gen'], islands) == '']    # A second island's slack has no goal.
-    return targets, {'swing': area.swing_epc(gv['Gen'], main_gen, slack)}
+    return targets, {'swing': area.swing_epc(gv['Gen'], main_gen, slack), 'epc_only': epc_only_elements(gv, case)}
 
 def build_targets(gv: dict[str,pd.DataFrame], case: dict[str,pd.DataFrame], swing_buses: Collection[int] = ()) -> dict[str,pd.DataFrame]:
     """

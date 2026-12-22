@@ -6,6 +6,8 @@ import contextlib
 import importlib.util
 import io
 import json
+import shutil
+import sys
 import tempfile
 from pathlib import Path
 import numpy as np
@@ -96,6 +98,7 @@ def test_step_02_counts_load_units_as_area_load_and_never_balances_them():
 def test_step_02_topology_mode_end_to_end():
     gen, load = two_cases()
     epc_gen = gen.assign(MWSetPoint=[0.0, 150.0, 50.0]).iloc[1:]
+    epc_gen = pd.concat([epc_gen, gens([('e9', 1, '1', 'Closed', 'GT', 25.0, 100.0, 0.0)]).assign(BusNum=8, MW=0.0, NomkV=230.0, BusName='b9')], ignore_index=True)   # Not in the case.
     epc_load = load.assign(SMW=300.0)
     with saved_settings(), tempfile.TemporaryDirectory() as d:
         step = load_step_02(Path(d), 'topology')
@@ -103,7 +106,8 @@ def test_step_02_topology_mode_end_to_end():
         sa = CaseSimAuto({'h1.epc': (epc_gen, epc_load), 'Prepared.pwb': (gen, load)}, slack=[99, 2])   # h1 is on a slack bus.
         step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
         log = pd.read_excel(step.out_dir / 'h1_Log.xlsx', sheet_name=None)
-        assert set(log) == {'exceptions', 'runs'} and list(log['runs']['Run']) == ['main']
+        assert set(log) == {'exceptions', 'runs', 'epc_only'} and list(log['runs']['Run']) == ['main']
+        assert log['epc_only']['ObjectID'].tolist() == ['e9'] and log['epc_only']['MW'].tolist() == [25.0], log['epc_only']
         assert sorted(fp.name for fp in step.out_dir.glob('*.xlsx')) == ['h1_Log.xlsx']
     out = sa.saved['h1.pwb']
     assert out['Gen']['MWSetPoint'].round(6).to_dict() == {'xx': 0.0, 'g1': 150.0, 'h1': 100.0}   # h1: left alone.
@@ -170,6 +174,142 @@ def test_step_02_saves_the_case_when_the_log_fails():
                 step.pw.write_excel, step.area.areas = real_write, real_areas
             assert 'h1.pwb' in sa.saved, failure
 
+def area_hour_case():
+    gen, load = two_cases()
+    epc_gen = gens([('e1', 1, '1', 'Closed', 'GT', 150.0, 1000.0, 0.0), ('e2', 1, '2', 'Closed', 'HY', 50.0, 1000.0, 0.0)]).assign(BusNum=[1, 2], MW=0.0, NomkV=230.0, BusName='b')
+    epc_load = loads([('e1', 1, 'Closed', 300.0, 0.0, 0.0, 30.0)]).assign(BusNum=3, NomkV=230.0, BusName='b')
+    return CaseSimAuto({'h1.epc': (epc_gen, epc_load), 'Prepared.pwb': (gen, load)}, slack=[99])
+
+def test_step_02_marks_an_hour_that_does_not_solve_at_the_end_as_check():
+    with saved_settings(), tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+        step = load_step_02(Path(d), 'area')
+        sa = area_hour_case()
+        real_solve = pw.solve
+        # Only the solve create_case() itself makes (the last one) fails.
+        pw.solve = lambda *args, **kwargs: real_solve(*args, **kwargs) and sys._getframe(1).f_code.co_name != 'create_case'
+        try:
+            step.create_case(sa, step.gv_dir / 'h1.epc', step.out_dir / 'h1.pwb')
+        finally:
+            pw.solve = real_solve
+        assert (step.out_dir / 'h1.pwb').exists()
+        sheets = pd.read_excel(step.out_dir / 'h1_Log.xlsx', sheet_name=None)
+    assert 'stopped: the case does not solve at the end' in sheets['runs']['Note'].iloc[-1], sheets['runs']
+    assert step._hour_row('h1', sheets)['Status'] == 'check'
+
+def test_step_02_deletes_the_old_logs_before_any_hour_connects():
+    old = {'runs': pd.DataFrame({'Run': ['main'], 'Swing MW After': [0.0], 'Note': ['']})}
+    for workers in (1, 2):
+        with saved_settings(), tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out:
+            step = load_step_02(Path(d), 'area')
+            (step.gv_dir / 'h2.epc').write_text('')
+            (step.gv_dir / 'h3.epc').write_text('')
+            (step.out_dir / 'h3.pwb').write_text('')                # Done: keeps its log.
+            for h in ('h1', 'h3'):
+                pw.write_excel(step.out_dir / f'{h}_Log.xlsx', old)
+            (step.out_dir / 'h2_Log.xlsx').mkdir()                  # Cannot be deleted (open in Excel on Windows; here a folder): a warning.
+            def no_seat(*args):
+                raise pw.SimAutoError('no free SimAuto seat')
+            real, pw.connect, step._scale_hours_parallel = pw.connect, no_seat, no_seat
+            try:
+                step.scale_hours(workers)
+                assert False
+            except pw.SimAutoError:
+                pass
+            finally:
+                pw.connect = real
+            assert not (step.out_dir / 'h1_Log.xlsx').exists() and (step.out_dir / 'h3_Log.xlsx').exists()
+            assert 'WARNING: could not delete the old h2_Log.xlsx' in out.getvalue()
+
+def test_merge_lists_an_hour_without_a_log_as_no_log():
+    with saved_settings(), tempfile.TemporaryDirectory() as d:
+        step = load_step_02(Path(d), 'area')
+        for name in ('h0', 'h2'):
+            (step.gv_dir / f'{name}.epc').write_text('')
+        runs = pd.DataFrame({'Run': ['main'], 'Swing MW After': [1.0]}).reindex(columns=scale.RUN_COLUMNS)
+        pw.write_excel(step.out_dir / 'h1_Log.xlsx', {'runs': runs})
+        hours = pd.read_excel(step.merge(step.out_dir), sheet_name='hours')
+        assert hours['Hour'].tolist() == ['h0', 'h1', 'h2'] and hours['Status'].tolist() == ['no log', 'ok', 'no log'], hours
+        assert bool(hours.loc[0, ['Final Swing MW', 'Exceptions Gen/Load']].isna().all())
+        (step.out_dir / 'h1_Log.xlsx').unlink()             # Every hour failed: still listed.
+        assert pd.read_excel(step.merge(step.out_dir), sheet_name='hours')['Status'].tolist() == ['no log'] * 3
+        pw.write_excel(step.out_dir / 'h1_Log.xlsx', {'runs': runs})
+        shutil.rmtree(step.gv_dir)                          # No folder of EPCs: no extra rows, no error.
+        assert pd.read_excel(step.merge(step.out_dir), sheet_name='hours')['Hour'].tolist() == ['h1']
+
+def test_hour_row_counts_only_statcoms_which_stayed_closed():
+    exc = pd.DataFrame({'Table': ['STATCOM', 'STATCOM', 'STATCOM', 'Gen'], 'ObjectID': ['a', 'b', 'c', 'g'],
+                        'Final Status': ['Closed', 'Open', '', 'Closed']}).reindex(columns=scale.EXCEPTION_COLUMNS)
+    runs = pd.DataFrame({'Run': ['main'], 'Swing MW After': [0.0]}).reindex(columns=scale.RUN_COLUMNS)
+    with saved_settings(), tempfile.TemporaryDirectory() as d:
+        step = load_step_02(Path(d), 'area')
+        pw.write_excel(Path(d) / 'x.xlsx', {'exceptions': exc, 'runs': runs})      # Blank cells come back as NaN.
+        for sheets in ({'exceptions': exc, 'runs': runs}, pd.read_excel(Path(d) / 'x.xlsx', sheet_name=None)):
+            row = step._hour_row('h', sheets)
+            assert row['Exceptions STATCOM'] == 1 and row['Exceptions Gen/Load'] == 1, row
+
+def test_step_01_runs_to_the_end_and_carries_on_when_its_workbooks_are_locked():
+    gen, load = two_cases()
+    with saved_settings(), tempfile.TemporaryDirectory() as d:
+        step = load_step_02(Path(d), 'area')
+        step.run.update(compute_pvqv=False, adjust_seed_shunts=False, gen_terminal_voltage_control=False)   # Not supported by the fakes.
+        prepared = Path(d) / 'Prepared'
+        prepared.mkdir()
+        step.prepared_dir = prepared
+        step.pw_fp, step.pvqv_fp, step.fault_fp = prepared / 'Prepared.pwb', prepared / 'pvqv.csv', prepared / 'fault_duty.csv'
+        step.dummy_bus_fp, step.prep_stamp_fp = prepared / 'DummyBus.aux', prepared / 'Prepared_Settings.json'
+        step.prep_log_fp, step.created_elements_fp = prepared / 'Prepared_Log.xlsx', prepared / 'Prepared_CreatedElements.xlsx'
+        step.seed_dir.mkdir()
+        (step.seed_dir / 'seed.pwb').write_text('')
+        sa = CaseSimAuto({'seed.pwb': (gen, load)}, slack=[99])
+        closed = []
+        sa.CloseCase = lambda: closed.append(1) or ('',)
+        real_connect, real_write = pw.connect, pw.write_excel
+        def locked(fp, sheets):
+            raise PermissionError(fp)
+        pw.connect = lambda: sa
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                step.prepare()
+                assert step.pw_fp.exists() and step.prep_stamp_fp.exists() and step.prepared_changes() == []
+                step.pw_fp.unlink()
+                pw.write_excel = locked
+                step.prepare()                                  # The log cannot be written: still prepared.
+        finally:
+            pw.connect, pw.write_excel = real_connect, real_write
+        assert step.pw_fp.exists() and step.prepared_changes() == [] and len(closed) == 2
+        assert 'WARNING: could not write Prepared_Log.xlsx' in out.getvalue()
+
+def test_step_01_topology_mode_carries_on_when_its_created_elements_workbook_is_locked():
+    class Reached(Exception):
+        pass
+    def locked(fp, sheets):
+        raise PermissionError(fp)
+    def reached(*args):
+        raise Reached
+    fakes = {'create_dummy_bus_aux': lambda *a: None, 'open_gv_case': lambda *a: None, 'get_case_data': lambda *a: {},
+             'create_missing_elements': lambda *a: {}, 'fix_transformer_taps': reached}      # The step after the workbook.
+    with saved_settings(), tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out:
+        step = load_step_02(Path(d), 'topology')
+        step.prepared_dir, step.created_elements_fp = Path(d), Path(d) / 'Prepared_CreatedElements.xlsx'
+        step.seed_dir.mkdir()
+        (step.seed_dir / 'seed.pwb').write_text('')
+        gen, load = two_cases()
+        real = {name: getattr(step.topo, name) for name in fakes}
+        real_connect, real_write = pw.connect, pw.write_excel
+        pw.connect, pw.write_excel = lambda: CaseSimAuto({'seed.pwb': (gen, load)}, slack=[99]), locked
+        try:
+            for name, f in fakes.items():
+                setattr(step.topo, name, f)
+            step.prepare()
+            assert False
+        except Reached:
+            pass
+        finally:
+            pw.connect, pw.write_excel = real_connect, real_write
+            for name, f in real.items():
+                setattr(step.topo, name, f)
+        assert 'WARNING: could not write Prepared_CreatedElements.xlsx' in out.getvalue()
+
 def test_merge_reports_merges_hour_logs():
     spec = importlib.util.spec_from_file_location('merge_reports', Path(__file__).resolve().parents[1] / 'pcm_to_pf.py')
     assert spec is not None and spec.loader is not None
@@ -180,9 +320,10 @@ def test_merge_reports_merges_hour_logs():
     with tempfile.TemporaryDirectory() as d:
         out_dir = Path(d) / 'Output'
         out_dir.mkdir()
+        setattr(merge_reports, 'gv_dir', Path(d) / 'HourEPCs')      # Not the repo's own EPCs.
         areas_a = pd.DataFrame({'AreaNumber': [1, 1], 'Group': ['Load', 'Coal'], 'Unmet MW': [1.0, 0.0], 'Not Reached MW': [0.5, 0.0],
                                 'Balance MW': [2.0, 3.0], 'Error MW': [-4.0, 1.0]}).reindex(columns=area.AREAS_COLUMNS)
-        exc_a = pd.DataFrame({'Table': ['Gen', 'STATCOM'], 'ObjectID': ['g1', 'SC1']}).reindex(columns=scale.EXCEPTION_COLUMNS)
+        exc_a = pd.DataFrame({'Table': ['Gen', 'STATCOM'], 'ObjectID': ['g1', 'SC1'], 'Final Status': ['Closed', 'Closed']}).reindex(columns=scale.EXCEPTION_COLUMNS)
         runs_a = pd.DataFrame({'Run': ['main', 'balance1'], 'Swing MW After': [10.0, 25.0]}).reindex(columns=scale.RUN_COLUMNS)
         pw.write_excel(out_dir / 'HourA_Log.xlsx', {'areas': areas_a, 'exceptions': exc_a, 'runs': runs_a})
         runs_b = pd.DataFrame({'Run': ['main', 'balance1'], 'Swing MW After': [9.0, 7.0],      # Final balance ran out of rounds.
@@ -195,7 +336,7 @@ def test_merge_reports_merges_hour_logs():
                                                     'runs': pd.DataFrame(columns=scale.RUN_COLUMNS)})
         target = merge_reports.merge(out_dir)
         sheets = pd.read_excel(target, sheet_name=None)
-    assert set(sheets) == {'hours', 'areas', 'exceptions', 'runs', 'shortfall', 'hydro'}, set(sheets)
+    assert set(sheets) == {'hours', 'areas', 'exceptions', 'runs', 'shortfall', 'hydro', 'epc_only'}, set(sheets)
     for name in ('areas', 'exceptions', 'runs'):
         assert sheets[name].columns[0] == 'Hour', name
     assert len(sheets['hours']) == 3

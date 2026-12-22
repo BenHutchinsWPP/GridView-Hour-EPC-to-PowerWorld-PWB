@@ -4,7 +4,9 @@ Tests for Scripts/scale.py (the scaling engine). Needs no PowerWorld.
 """
 import contextlib
 import io
+import os
 import tempfile
+import threading
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -164,6 +166,25 @@ def test_iterate_raises_when_the_case_does_not_solve():
         assert False
     except pw.SimAutoError:
         pass
+
+def _die(pw_fp, part):
+    os._exit(1)     # As when PowerWorld takes a worker process down. Module-level so the workers can import it.
+
+def test_gen_targets_parallel_raises_when_a_worker_dies():
+    done, out = threading.Event(), {}
+    def run():
+        try:
+            scale.test_gen_targets_parallel(Path('x.pwb'), pd.DataFrame({'Success': [True, True]}))
+        except Exception as e:
+            out['error'] = e
+        done.set()
+    real, scale.test_gen_targets = scale.test_gen_targets, _die
+    try:
+        threading.Thread(target=run, daemon=True).start()       # A regression to a waiting pool can't hang the suite.
+        assert done.wait(60), 'test_gen_targets_parallel hangs when a worker dies'
+    finally:
+        scale.test_gen_targets = real
+    assert type(out['error']).__name__ == 'BrokenProcessPool'
 
 def test_test_gen_targets_only_writes_included_rows():
     class Recording(FakeSimAuto):

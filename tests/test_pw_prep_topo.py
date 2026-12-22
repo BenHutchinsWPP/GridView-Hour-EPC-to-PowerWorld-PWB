@@ -450,6 +450,33 @@ def test_settings_check_steps_and_workers():
             except ValueError:
                 pass
 
+def test_epc_only_elements_lists_closed_gens_and_loads_the_case_lacks():
+    named = lambda df: df.assign(BusName='B')
+    gv = {'Gen': named(gens([('g1', 1, '1', 'Closed', 'UN', 50.0, 100.0, 0.0), ('g2', 1, '2', 'Closed', 'UN', -80.0, 100.0, 0.0),
+                             ('g3', 1, '3', 'Open', 'UN', 70.0, 100.0, 0.0), ('g4', 1, '4', 'Closed', 'UN', 0.0, 100.0, 0.0),
+                             ('g5', 1, '5', 'Closed', 'UN', 10.0, 100.0, 0.0)])),
+          'Load': named(loads([('l1', 1, 'Closed', 5.0, 0.0, 0.0, 0.0), ('l2', 1, 'Closed', -30.0, 0.0, 0.0, 0.0),
+                               ('l3', 1, 'Open', 40.0, 0.0, 0.0, 0.0), ('l4', 1, 'Closed', 0.0, 0.0, 0.0, 0.0),
+                               ('l5', 1, 'Closed', 0.0, 0.0, 0.0, 7.0), ('l6', 1, 'Closed', 9.0, 0.0, 0.0, 0.0)]))}
+    case = {'Gen': gv['Gen'][gv['Gen']['ObjectID'] == 'g5'], 'Load': gv['Load'][gv['Load']['ObjectID'] == 'l6']}
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        df = topo.epc_only_elements(gv, case)
+    assert list(df.columns) == ['Table', 'ObjectID', 'BusNum', 'BusName', 'ID', 'MW']
+    assert df[['Table', 'ObjectID', 'MW']].values.tolist() == [['Gen', 'g2', -80.0], ['Gen', 'g1', 50.0], ['Load', 'l2', -30.0],
+                                                               ['Load', 'l1', 5.0], ['Load', 'l5', 0.0]]
+    warning = out.getvalue()
+    assert warning.count('WARNING') == 1 and '2 gens -30.0 MW net' in warning and '3 loads -25.0 MW net' in warning
+    # Nothing missing: no rows, the same columns, no warning.
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        none = topo.epc_only_elements(gv, gv)
+    assert list(none.columns) == list(df.columns) and len(none) == 0 and out.getvalue() == ''
+    # An empty case lacks everything.
+    empty = {t: gv[t].iloc[:0] for t in gv}
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert len(topo.epc_only_elements(gv, empty)) == 7
+
 if __name__ == '__main__':
     tests = [f for name, f in dict(globals()).items() if name.startswith('test_')]
     for test in tests:
