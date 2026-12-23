@@ -56,10 +56,13 @@ load_unit_types = ["MP"]
 # MW is subtracted from their area's load target (MW only, not Mvar), and they are left out of the generation targets. One
 # whose key (bus & ID) is in the PWB too stays generation. [] = off: they count as ordinary generation.
 netted_gen_ids = ["DG"]
-# Non-conforming loads (load AGC = NO in PowerWorld, or flagged in the EPC): false = never scaled, and left out of both
-# cases' area load totals; those whose key is in the EPC take its status and MW/Mvar 1:1, the rest keep their seed values.
-# true = scaled like any other load.
+# Non-conforming loads (load AGC = NO in PowerWorld, or flagged in the EPC): false = never scaled: those whose key (bus & ID)
+# is in the EPC take its status and MW/Mvar 1:1, the rest keep their seed values. true = scaled like any other load.
 scale_nonconforming = false
+# What each area's load is matched on, while non-conforming loads aren't scaled. true = its total load (conforming +
+# non-conforming): the conforming loads are scaled to make up for non-conforming load which only one of the cases has.
+# false = conforming load only: each stays nearer its EPC value, but the area's total is off by that difference.
+match_total_load = true
 # Before scaling, the targets are balanced for the change in losses too: each area's losses (LossMW) are expected to go
 # as (its target load / its seed load) ** loss_exponent. 2 = I^2 R; 0 = losses stay at their seed values. The areas
 # sheet shows Seed, Est. and Final Loss MW, to check it by.

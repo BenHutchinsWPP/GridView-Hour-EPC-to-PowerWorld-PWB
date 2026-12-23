@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 import numpy as np
 import pandas as pd
-from helpers import cell, FakeSimAuto, SwingSimAuto, gens, hour_files, load_step_02, load_step_02_module, loads, module_settings, restore_settings, saved_settings, seed_files, swing_case
+from helpers import conforming_only, cell, FakeSimAuto, SwingSimAuto, gens, hour_files, load_step_02, load_step_02_module, loads, module_settings, restore_settings, saved_settings, seed_files, swing_case
 from Scripts import area, hour, parallel, pw, prep, scale, seed, balance, hour_log, topology, case_tables, area_gen
 
 def saved_name(fp):
@@ -398,6 +398,7 @@ def test_step_02_plan_left_by_a_failed_hour_has_nothing_reached_yet():
         plan = pd.read_excel(out_fp.parent / 'h1_Log.xlsx', sheet_name='areas')
     assert (plan['Not Reached MW'] == 0).all() and (plan['Balance MW'] == 0).all() and plan['Final MW'].isna().all()
 
+@conforming_only
 def test_step_02_estimates_losses_and_clears_untouched_dist_gen():
     # Seed losses 10 MW; area 1's load goes 200 -> 300 MW (non-conforming ln's 50 MW stays): (350/250)^2 * 10 = 19.6.
     gen, load = two_cases()
@@ -584,6 +585,7 @@ def step_02_hour_with_a_failure(fail_balance=False, fail_distgen=False):
         assert calls[:2] == [None, 'Final balance 1'], calls         # Round 1 ran, then round 2's read raised.
     return sheets['runs'], sheets['areas'], sa.saved['h1.pwb']
 
+@conforming_only       # The test's own 50 MW on l2 would show as unexplained.
 def test_step_02_keeps_the_hour_when_the_final_balance_raises():
     runs, areas, _ = step_02_hour_with_a_failure(fail_balance=True)
     assert runs['Run'].tolist()[-2:] == ['balance1', 'balance2'], runs                 # Round 1 is kept...

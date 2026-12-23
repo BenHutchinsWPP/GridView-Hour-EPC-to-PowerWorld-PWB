@@ -75,7 +75,8 @@ def build_targets(epc: dict[str, pd.DataFrame], case: dict[str, pd.DataFrame], s
     (hydro.pack(), with hydro.MODE); reports['hydro'] is the `hydro` sheet (empty without it, or with MODE 'off').
     EPC gens with an ID in NETTED_GEN_IDS and no key in the PWB are taken off their area's load target (netted_gens()).
     reports['nonconforming']: ObjectIDs of the main island's non-conforming loads (flagged in either case; empty with
-    SCALE_NONCONFORMING). They are out of the area totals, the balances and the make-up; those with a key in the EPC are
+    SCALE_NONCONFORMING). They take no share of the area targets, the balances or the make-up, and are in the area totals only with
+    MATCH_TOTAL_LOAD; those with a key in the EPC are
     target rows (Method 'EPC 1:1': the EPC's status and MW/Mvar), the rest are left as is.
     Gens on swing_buses (the slack bus) are left out of both cases: the solution sets their MW, and swing balancing
     deals with what they carry.
@@ -87,7 +88,7 @@ def build_targets(epc: dict[str, pd.DataFrame], case: dict[str, pd.DataFrame], s
     epc_island_by_bus (islands.epc_islands(), or islands.pwb_islands_for_epc() without EPC_DC_ISLANDS): the EPC's gens/loads outside its main island are left out of the
     targets. Those in it all count, also on a bus which the PWB has in another island: the PWB's main island carries them.
     reports['islanded_epc'] has the MW left out which the targets would have counted (Closed; not DC ties, swing-bus gens,
-    or non-conforming loads) per (AreaNumber, Group).
+    or, without MATCH_TOTAL_LOAD, non-conforming loads) per (AreaNumber, Group).
     """
     epc = dict(epc)
     if case_tables.GEN_TYPES_FROM_PWB:
@@ -100,7 +101,7 @@ def build_targets(epc: dict[str, pd.DataFrame], case: dict[str, pd.DataFrame], s
     og = case_tables.scalable_gens(og[~is_net[og.index]])
     og = og[case_tables.closed(og) & ~og['BusNum'].isin(swing_buses)]
     ol = ol[case_tables.closed(ol)]
-    if not area_load.SCALE_NONCONFORMING:
+    if not (area_load.SCALE_NONCONFORMING or area_load.MATCH_TOTAL_LOAD):
         ol = ol[area_load.conforming(ol)]
     islanded_epc = pd.concat([case_tables.by_group(og, og['MWSetPoint'].fillna(0.0), case_tables.classify_gen_type(og)),
                               case_tables.by_group(ol, ol['SMW'].fillna(0.0)), case_tables.by_group(lu, -lu['MWSetPoint'].fillna(0.0))])

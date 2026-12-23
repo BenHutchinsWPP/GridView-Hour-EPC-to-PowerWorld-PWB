@@ -28,14 +28,15 @@ def areas(final: dict[str, pd.DataFrame] | None, reports: dict[str, pd.DataFrame
     scaling (None: nothing reached or balanced). runs: the hour's scale.Runs; the moved tables (after scaling) of the
     runs with a `ledger` (the final balance rounds and the make-up) are read from them (midrun and prebalance runs have
     none: they reach Balance through _Target - Planned MW). Gens on swing_buses are left out, as in build_targets(). The
-    non-conforming loads (reports['nonconforming']) are left out of every column but the Load row's Note.
+    non-conforming loads (reports['nonconforming']) are left out of every column but the Load row's Note,
+    unless area_load.MATCH_TOTAL_LOAD: then the Load row is all of the area's load.
     Units cut off from the main island while scaling (final's CutOff column, islands.mark_cut_off()) are not in Final MW:
     their MW is in the Note, not 'unexplained'.
     Losses go on each area's Load row: Seed and Est. from reports['area_loss'] (loss_estimate()), Final from final_loss
     (area_losses() of the scaled case). An area with losses but no load gets a Load row for them.
     """
     key = ['AreaNumber', 'Group']
-    nonc = reports['nonconforming']
+    nonc = set() if area_load.MATCH_TOTAL_LOAD else reports['nonconforming']
     plan = pd.concat([reports['area_gen'].rename(columns={'GenType': 'Group'}),
                       reports['area_load'].rename(columns={'Seed Loads': 'Seed Online'}).assign(Group='Load')]).set_index(key)
     parts: dict[str, pd.Series] = {}
@@ -147,7 +148,10 @@ def _area_notes(out: pd.DataFrame, plan: pd.DataFrame, ledger: pd.Series) -> lis
                 n.append(f'non-conforming left as is: {left:.1f} MW')
             n_only = p.get('EPC-only Nonconforming Loads', 0)
             if pd.notna(n_only) and n_only:
-                n.append(f"non-conforming only in the EPC, not served: {p['EPC-only Nonconforming MW']:.1f} MW ({int(n_only)} load{'s' if n_only != 1 else ''})")
+                n.append(f"non-conforming only in the EPC, {'carried by the conforming loads' if area_load.MATCH_TOTAL_LOAD else 'not served'}: {p['EPC-only Nonconforming MW']:.1f} MW ({int(n_only)} load{'s' if n_only != 1 else ''})")
+            shift = p.get('Conforming Shift MW', 0)
+            if pd.notna(shift) and abs(shift) > 0.05:
+                n.append(f'conforming load moved to match the total: {shift:+.1f} MW')
             label = f"load units ({'/'.join(sorted(case_tables.LOAD_UNIT_TYPES))})"
             for what, mw, count in (('set to EPC', 'LU Set To EPC MW', 'LU Set To EPC Loads'), ('scaled with load', 'LU Scaled MW', 'LU Scaled Loads')):
                 if p.get(count, 0) and pd.notna(p.get(count)):

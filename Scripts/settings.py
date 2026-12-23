@@ -20,7 +20,7 @@ MODULES = {'pw': pw, 'prep': prep, 'topology': topology, 'area': area, 'scale': 
 HOMES = {('area', k): module for module, keys in {
     balance: ('balance_tol_mw', 'balance_max_rounds', 'balance_trigger_mw', 'balance_at_swing_limits'),
     case_tables: ('gen_types', 'unit_gentype', 'fuel_gentype', 'manual_unit_types', 'load_unit_types', 'gen_types_from_pwb'),
-    area_load: ('scale_nonconforming', 'netted_gen_ids'),
+    area_load: ('scale_nonconforming', 'match_total_load', 'netted_gen_ids'),
     area_gen: ('commit', 'commit_max_cf', 'capacity_types', 'off_at_zero_types', 'max_unknown_share', 'makeup'),
 }.items() for k in keys}
 
@@ -51,7 +51,7 @@ SETTINGS = {
     'pw': {'mva_mismatch_threshold'},
     'prep': {'swing_mw_max', 'swing_mw_min', 'shunt_vlow', 'shunt_vhigh', 'shunt_max_iterations'},
     'topology': {'tap_threshold', 'unsupported_gv_branch_types'},
-    'area': {'commit', 'commit_max_cf', 'capacity_types', 'off_at_zero_types', 'manual_unit_types', 'load_unit_types', 'netted_gen_ids', 'scale_nonconforming',
+    'area': {'commit', 'commit_max_cf', 'capacity_types', 'off_at_zero_types', 'manual_unit_types', 'load_unit_types', 'netted_gen_ids', 'scale_nonconforming', 'match_total_load',
              'loss_exponent', 'epc_dc_islands', 'makeup', 'balance_tol_mw', 'balance_max_rounds', 'balance_trigger_mw',
              'balance_at_swing_limits', 'max_unknown_share', 'shortfall_report_mw', 'gen_types_from_pwb', 'gen_types', 'unit_gentype', 'fuel_gentype'},
     'scale': {'add_statcoms', 'drop_collapsed', 'exclude_vmin', 'exclude_vmax', 'statcom_vpu', 'statcom_vnom_min',

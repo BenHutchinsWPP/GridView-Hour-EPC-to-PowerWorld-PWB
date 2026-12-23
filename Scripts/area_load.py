@@ -51,9 +51,12 @@ def sign_share(value: pd.Series, area: pd.Series, target_pos: pd.Series, target_
     return new
 
 # Non-conforming loads: PowerWorld's load AGC field is NO (the RAW SCALE flag 0; an EPC's nonc flag 1, presumably).
-# False: they are left out of both cases' area totals. Those whose key is in the EPC take its status and MW/Mvar 1:1
+# False: they are never scaled. Those whose key is in the EPC take its status and MW/Mvar 1:1
 # (nonconforming_targets()); the others keep their seed values.
 SCALE_NONCONFORMING = False
+# True: each area's conforming loads are scaled so that its total load, with the non-conforming ones as they are planned, meets
+# the EPC's total. False: conforming load is matched to conforming load, and the non-conforming loads are in no total.
+MATCH_TOTAL_LOAD = True
 
 def conforming(load: pd.DataFrame) -> pd.Series:
     return load['AGC'].fillna('').astype(str).str.strip().str.upper() != 'NO'
@@ -81,6 +84,46 @@ def nonconforming_targets(epc_load: pd.DataFrame, case_load: pd.DataFrame) -> pd
     case_tables.mark_seed(df, 'Load')
     return df.set_index('ObjectID')
 
+def _area_load(load: pd.DataFrame, mw: list[str], mvar: list[str]) -> pd.DataFrame:
+    """Per area: 'MW' and 'Mvar' of the Closed loads, as the sums of those columns."""
+    on = load[case_tables.closed(load)]
+    return pd.DataFrame({'MW': on[mw].sum(axis=1).groupby(on['AreaNumber']).sum(), 'Mvar': on[mvar].sum(axis=1).groupby(on['AreaNumber']).sum()})
+
+def _planned_nonconforming(case_nonc: pd.DataFrame, keyed: pd.Series, nonc_rows: pd.DataFrame) -> pd.DataFrame:
+    """Per area: MW and Mvar of the PWB's non-conforming loads as planned (those without an EPC key at their seed values)."""
+    left = _area_load(case_nonc[~keyed], case_tables.LOAD_P, case_tables.LOAD_Q)
+    at_epc = nonc_rows.groupby('AreaNumber')[['SMW_Target', 'SMvar_Target']].sum().set_axis(['MW', 'Mvar'], axis=1)
+    return left.add(at_epc, fill_value=0.0)
+
+def nonconforming_shift(epc_nonc: pd.DataFrame, planned: pd.DataFrame) -> pd.DataFrame:
+    """
+    Per area (only those which differ): the EPC's non-conforming load less the PWB's as planned (_planned_nonconforming()).
+    The conforming loads take that much more than the EPC's, so that the area's total load matches (MATCH_TOTAL_LOAD).
+    """
+    shift = _area_load(epc_nonc, ['SMW'], ['SMvar']).sub(planned, fill_value=0.0)
+    return shift[(shift.abs() > 1e-6).any(axis=1)]
+
+def _total_load_report(report: pd.DataFrame, case_nonc: pd.DataFrame, planned: pd.DataFrame, shift: pd.DataFrame) -> pd.DataFrame:
+    """
+    MATCH_TOTAL_LOAD: the area report with the non-conforming loads counted in its Seed, Target and Planned (so what is
+    Unmet stays what the conforming loads couldn't take), and 'Conforming Shift MW'. Warns where they couldn't.
+    """
+    seed = _area_load(case_nonc, case_tables.LOAD_P, case_tables.LOAD_Q)
+    on = case_nonc[case_tables.closed(case_nonc)]
+    r = report.set_index('AreaNumber')
+    per_area = lambda s: s.reindex(r.index).fillna(0.0)
+    for c in ('MW', 'Mvar'):
+        r[f'Seed {c}'] += per_area(seed[c])
+        r[f'Target {c}'] += per_area(planned[c])
+        r[f'Planned {c}'] += per_area(planned[c])
+    r['Seed Loads'] += per_area(on.groupby('AreaNumber').size())
+    r['Conforming Shift MW'] = per_area(shift['MW'])
+    short = r[(r['Conforming Shift MW'] != 0) & (r['Unmet MW'].abs() > 1.0)]
+    if len(short):
+        print('WARNING: the conforming loads cannot make up the difference in non-conforming load of area(s) '
+              + ', '.join(f'{a} ({mw:+,.0f} MW Unmet)' for a, mw in short['Unmet MW'].items()) + '.')
+    return r.reset_index()
+
 def _nonconforming_report(load_report: pd.DataFrame, case_nonc: pd.DataFrame, keyed: pd.Series,
                           nonc_rows: pd.DataFrame, epc_only: pd.DataFrame) -> pd.DataFrame:
     """
@@ -100,16 +143,18 @@ def _nonconforming_report(load_report: pd.DataFrame, case_nonc: pd.DataFrame, ke
     report = report.reindex(index).fillna(0.0).join(cols.reindex(index)).fillna(0.0)
     if len(epc_only):
         print(f'WARNING: {len(epc_only)} non-conforming EPC loads ({epc_only["SMW"].sum():,.1f} MW) are not in the PWB, so not '
-              f'served (nor in the Target MW), in area(s) {", ".join(map(str, sorted(epc_only["AreaNumber"].unique())))}.')
+              f'served {"directly (the conforming loads carry their MW)" if MATCH_TOTAL_LOAD else "(nor in the Target MW)"}, in area(s) {", ".join(map(str, sorted(epc_only["AreaNumber"].unique())))}.')
     return report.reset_index()
 
 LOAD_FACTOR_WARNING = 5.0       # Warn where an area's loads of one sign are scaled up by more than this (and by over 10 MW).
 
-def load_targets(epc_load: pd.DataFrame, case_load: pd.DataFrame, no_mvar: Collection[str] = ()) -> tuple[pd.DataFrame, pd.DataFrame]:
+def load_targets(epc_load: pd.DataFrame, case_load: pd.DataFrame, no_mvar: Collection[str] = (),
+                 shift: pd.DataFrame | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     Returns (targets, area report). targets holds the case's Closed loads. Open loads aren't scaled.
     An EPC load counts by its SMW and SMvar only: GridView ignores its I, Z and dist gen. The seed side sums S + I + Z.
     no_mvar: ObjectIDs which take no share of an area's fallback Mvar (sign_share(): the load units, whose Mvar is set by the solution).
+    shift: 'MW' and 'Mvar' per AreaNumber, added to the EPC's positive totals (nonconforming_shift()).
     """
     epc = epc_load.assign(P=epc_load['SMW'].fillna(0.0).where(case_tables.closed(epc_load), 0.0),
                           Q=epc_load['SMvar'].fillna(0.0).where(case_tables.closed(epc_load), 0.0))
@@ -127,6 +172,10 @@ def load_targets(epc_load: pd.DataFrame, case_load: pd.DataFrame, no_mvar: Colle
     # Then each area's positive and negative basis is scaled to the EPC's totals, for MW and for Mvar. See sign_share().
     # Where every key matches, the factors are 1 and each load gets its own EPC value.
     tgt = pd.concat([netted_sign_totals(epc, case_load, 'P', 'MW'), netted_sign_totals(epc, case_load, 'Q', 'Mvar')], axis=1)
+    if shift is not None:
+        tgt = tgt.reindex(tgt.index.union(shift.index)).fillna(0.0)
+        for c in ('MW', 'Mvar'):
+            tgt[f'{c} +'] = tgt[f'{c} +'].add(shift[c], fill_value=0.0)
     seed = pd.concat([sign_totals(df['P'], df['AreaNumber'], 'MW'), sign_totals(df['Q'], df['AreaNumber'], 'Mvar')], axis=1)
     df['SMW_Target'] = sign_share(df['Basis MW'], df['AreaNumber'], tgt['MW +'], tgt['MW -'])
     # Mvar of a sign which no load in the area has is spread over its zero-Mvar loads in proportion to |MW|.
@@ -318,7 +367,7 @@ def plan_loads(epc_load: pd.DataFrame, case_load: pd.DataFrame, units: LoadUnits
     PWB's non-conforming loads). netted: the EPC's Closed netted gens (netted_gens()).
     """
     # Non-conforming is decided by key: a PWB load flagged in either case is out of both cases' totals (and so is an
-    # EPC load flagged, or with a flagged PWB key).
+    # EPC load flagged, or with a flagged PWB key), unless MATCH_TOTAL_LOAD counts them all.
     if SCALE_NONCONFORMING:
         nonc_ids, epc_nonc = set(), pd.Series(False, index=epc_load.index)
     else:
@@ -329,16 +378,21 @@ def plan_loads(epc_load: pd.DataFrame, case_load: pd.DataFrame, units: LoadUnits
     is_nonc = case_load['ObjectID'].isin(nonc_ids)
     case_nonc = case_load[is_nonc]
     pwb_only = units.pwb_only
-    load, report = load_targets(_with_units(epc_load[~epc_nonc], pd.concat([units.epc_only, netted])),
-                                _with_units(case_load[~is_nonc], pwb_only), no_mvar=pwb_only['ObjectID'])
-    scaled = load_unit_scaled(pwb_only, load)
-    load = load.drop(index=pwb_only['ObjectID'].tolist())
-    report = _load_unit_report(_netted_report(report, netted), units.pwb, units.keyed_rows, scaled)
     # Those with a key in the EPC take its status and MW 1:1 (target rows), unless Open in both cases (nothing to
     # change); the rest keep their seed values.
     epc_status = case_nonc['ObjectID'].map(epc_load.set_index('ObjectID')['Status'])
     keyed = epc_status.notna() & ~((epc_status == 'Open') & (case_nonc['Status'] == 'Open'))
     nonc_rows = nonconforming_targets(epc_load, case_nonc[keyed])
+    planned_nonc = _planned_nonconforming(case_nonc, keyed, nonc_rows)
+    shift = nonconforming_shift(epc_load[epc_nonc], planned_nonc) if MATCH_TOTAL_LOAD else None
+    load, report = load_targets(_with_units(epc_load[~epc_nonc], pd.concat([units.epc_only, netted])),
+                                _with_units(case_load[~is_nonc], pwb_only), no_mvar=pwb_only['ObjectID'], shift=shift)
+    scaled = load_unit_scaled(pwb_only, load)
+    load = load.drop(index=pwb_only['ObjectID'].tolist())
+    report = _load_unit_report(_netted_report(report, netted), units.pwb, units.keyed_rows, scaled)
     epc_only = epc_load[epc_nonc & case_tables.closed(epc_load) & ~epc_load['ObjectID'].isin(case_load['ObjectID'])]
     epc_only = epc_only[(epc_only[['SMW', 'SMvar']].fillna(0.0) != 0).any(axis=1)]      # Not those carrying nothing.
-    return pd.concat([load, nonc_rows]), [units.keyed_rows, scaled], _nonconforming_report(report, case_nonc, keyed, nonc_rows, epc_only), nonc_ids
+    report = _nonconforming_report(report, case_nonc, keyed, nonc_rows, epc_only)
+    if shift is not None:
+        report = _total_load_report(report, case_nonc, planned_nonc, shift)
+    return pd.concat([load, nonc_rows]), [units.keyed_rows, scaled], report, nonc_ids

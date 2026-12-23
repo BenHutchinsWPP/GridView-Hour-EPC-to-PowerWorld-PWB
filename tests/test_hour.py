@@ -77,9 +77,9 @@ def test_shipped_settings_hour_end_to_end():
         sa, sheets = shipped_hour(Path(d))
     targets = {(a, g): group(sheets, a, g)['Target MW'] for a, g in
                [(1, 'Load'), (1, 'Thermal'), (1, 'Hydro'), (2, 'Load'), (2, 'Thermal'), (2, 'Hydro')]}
-    assert targets == {(1, 'Load'): 1190.0, (1, 'Thermal'): 500.0, (1, 'Hydro'): 300.0, (2, 'Load'): 900.0,
+    assert targets == {(1, 'Load'): 1265.0, (1, 'Thermal'): 500.0, (1, 'Hydro'): 300.0, (2, 'Load'): 900.0,
                        (2, 'Thermal'): 820.0, (2, 'Hydro'): 92.0}, sheets['areas']
-    assert group(sheets, 1, 'Load')['Final MW'] == 1190.0, sheets['areas']
+    assert group(sheets, 1, 'Load')['Final MW'] == 1265.0, sheets['areas']
     assert sheets['runs']['Run'].tolist() == ['prebalance', 'main'], sheets['runs']        # Swing within 25 MW of its EPC MW: no final balance.
     assert abs(sheets['runs']['Swing MW After'].iloc[-1] - 362.1) < 0.05, sheets['runs']
     out = sa.saved['h1.pwb']
@@ -114,7 +114,7 @@ def test_a_load_unit_decided_by_key_counts_as_load_to_the_end_of_the_hour():
     with saved_settings(), tempfile.TemporaryDirectory() as d:
         _, bad = shipped_hour(Path(d), extra='gen_types_from_pwb = false\n', pump='GT', bad=('4',))
     row = group(bad, 1, 'Load')
-    assert row['Not Reached MW'] == 30 and row['Make-up MW'] == 30 and row['Final MW'] == 1190.0, bad['areas']
+    assert row['Not Reached MW'] == 30 and row['Make-up MW'] == 30 and row['Final MW'] == 1265.0, bad['areas']
     ex = bad['exceptions']
     assert (ex[ex['ObjectID'] == 'p1']['Group'] == 'Load unit').any(), ex
     makeup = bad['runs'][bad['runs']['Run'] == 'makeup']['Note'].str.cat()

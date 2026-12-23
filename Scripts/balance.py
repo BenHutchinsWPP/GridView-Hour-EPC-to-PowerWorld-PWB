@@ -7,7 +7,7 @@ from collections.abc import Callable, Collection, Iterable
 from collections.abc import Set as AbstractSet
 import numpy as np
 import pandas as pd
-from . import area_gen, case_tables, islands, pw, scale
+from . import area_gen, area_load, case_tables, islands, pw, scale
 from .swing import SWING_ID, limits, slack_buses, swing_goal, swing_mw, swing_units
 
 BALANCE_TOL_MW = 25.0       # Stop balancing once the swing is within this of 0 MW...
@@ -220,8 +220,8 @@ def makeup_targets(final: dict[str, pd.DataFrame], targets: dict[str, pd.DataFra
     touched. Gens: the same group's Closed gens with MW > 0 not on a swing bus, in proportion to MW (capped at MWMax
     going up, floor 0 going down); what they can't take goes onto the rest of the area's gens of every GenType, the same
     way (spread_by_group(), spill_all=False), and what the area can't take stays short. Loads: the area's Closed loads
-    with MW > 0, one factor on MW and Mvar; the non-conforming loads (`nonconforming`: reports['nonconforming']) neither
-    count as short nor take a share. A load unit (LOAD_UNIT_TYPES, in targets['Gen']) which was excluded counts its shortfall
+    with MW > 0, one factor on MW and Mvar; the non-conforming loads (`nonconforming`: reports['nonconforming']) never
+    take a share, and count as short only with area_load.MATCH_TOTAL_LOAD. A load unit (LOAD_UNIT_TYPES, in targets['Gen']) which was excluded counts its shortfall
     (-MW) as load shortfall, and never takes a gen share (movable_gens()). skip: ObjectIDs left out (balance_skips()).
     Returns (tables in balance_targets()' shape, {'Gen': MW asked, 'Load': MW asked}), or None if no group is short
     by 1 MW or more.
@@ -234,7 +234,8 @@ def makeup_targets(final: dict[str, pd.DataFrame], targets: dict[str, pd.DataFra
     nonc = set(nonconforming)
     tg = targets['Gen']
     s_gen = shortfall(tg[~case_tables.is_load_unit(tg)], lambda d: d['MWSetPoint'], lambda d: d['MWSetPoint_Target'], case_tables.gen_type)
-    s_load = shortfall(targets['Load'][~targets['Load'].index.isin(nonc)], lambda d: d[case_tables.LOAD_P].sum(axis=1), tp, None)
+    tl = targets['Load']
+    s_load = shortfall(tl if area_load.MATCH_TOTAL_LOAD else tl[~tl.index.isin(nonc)], lambda d: d[case_tables.LOAD_P].sum(axis=1), tp, None)
     # A load unit's shortfall is load shortfall (load = -MW).
     s_load = s_load.add(shortfall(tg[case_tables.is_load_unit(tg)], lambda d: d['MWSetPoint'], lambda d: d['MWSetPoint_Target'], None, sign=-1.0), fill_value=0.0)
     s_gen, s_load = s_gen[s_gen.abs() >= 1.0], s_load[s_load.abs() >= 1.0]

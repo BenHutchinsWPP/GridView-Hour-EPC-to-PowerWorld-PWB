@@ -2,13 +2,14 @@
 import sys
 import importlib.util
 import dataclasses
+import functools
 from typing import Any
 from contextlib import contextmanager
 from pathlib import Path
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from Scripts import case_tables, hour, pw, seed, settings
+from Scripts import area_load, case_tables, hour, pw, seed, settings
 
 # Field types by table, as PowerWorld's GetFieldList reports them: the types the code's field lists used to declare.
 # A location-suffixed field (e.g. 'BusIsStarBus:1') is listed by its base name.
@@ -233,6 +234,15 @@ def saved_settings():
     finally:
         restore_settings(saved)
         pw.print_opened, pw.print_solve_errors = prints
+
+def conforming_only(test):
+    """Runs a test with [area] match_total_load off: conforming load matched to conforming load."""
+    @functools.wraps(test)
+    def run(*args, **kwargs):
+        with saved_settings():
+            area_load.MATCH_TOTAL_LOAD = False
+            return test(*args, **kwargs)
+    return run
 
 def module_settings():
     return {(m, k): v for m in {*settings.MODULES.values(), *settings.HOMES.values()} for k, v in vars(m).items() if k.isupper()}

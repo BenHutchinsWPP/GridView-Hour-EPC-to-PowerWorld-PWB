@@ -7,7 +7,7 @@ import io
 from typing import Any
 import numpy as np
 import pandas as pd
-from helpers import cell, FakeSimAuto, SwingSimAuto, gens, loads, results, saved_settings
+from helpers import cell, conforming_only, FakeSimAuto, SwingSimAuto, gens, loads, results, saved_settings
 from Scripts import scale, area, balance, hour_log, topology, islands, case_tables, area_load, area_gen, hour
 
 def test_classify_gen_type():
@@ -519,6 +519,7 @@ def test_capacity_share_leaves_out_units_outside_the_main_island():
     assert g.loc['w3', 'MWSetPoint_Target'] == 0 and g.loc['w3', 'Status_Target'] == 'Open'
     assert g.loc[['w3'], 'Islanded'].all()
 
+@conforming_only
 def test_nonconforming_loads_are_left_alone():
     # l2 / e2 are non-conforming (AGC NO): kept at seed value, out of both area totals, out of balancing.
     case = loads([('l1', 1, 'Closed', 100.0, 0.0, 0.0, 10.0), ('l2', 1, 'Closed', 500.0, 0.0, 0.0, 0.0)]).assign(AGC=['YES', 'NO '])
@@ -541,6 +542,7 @@ def test_build_targets_leaves_slack_bus_gens_out_of_both_cases():
     assert targets['Gen'].index.tolist() == ['g1'] and targets['Gen'].loc['g1', 'MWSetPoint_Target'] == 80
     assert reports['area_gen']['Method'].tolist() == ['Scaled'] and reports['area_gen']['Unmet MW'].tolist() == [0.0]
 
+@conforming_only
 def test_nonconforming_is_decided_by_key():
     # l2 is non-conforming in the PWB only. The EPC's l2 (900 MW) must not be loaded onto l1: it is out of the area's
     # target (100), and l2 itself is set to its EPC value 1:1.
@@ -589,6 +591,7 @@ def test_decommit_skips_a_unit_which_cannot_go_and_tries_the_next():
     rows = gens([('A', 1, '1', 'Closed', 'GT', 1.0, 500.0, 0.0), ('B', 1, '2', 'Closed', 'GT', 1.0, 50.0, 0.0), ('C', 1, '3', 'Closed', 'GT', 1.0, 50.0, 0.0)])
     assert area_gen.commit(rows, 520.0 * area_gen.COMMIT_MAX_CF, 'Thermal', {'B', 'C'}).tolist() == [True, False, True]
 
+@conforming_only
 def test_epc_units_outside_the_epcs_main_island_are_left_out_of_the_targets():
     # (a) EPC hydro e2 and EPC load e2 on bus 2 (island 2) are out of Target MW and the Note says so; (c) bus 4 has a blank
     # island: dropped; (b) EPC X1 on bus 77 (main island) counts, netted when negative. Not counted in the Note:
@@ -705,6 +708,7 @@ def nonc_hour(case_rows, epc_rows, flags=('YES', 'YES'), epc_flags=('YES', 'YES'
         sheet = hour_log.areas(case_tables.read_case(sa), reports, targets, mk_runs)
     return sa, targets, reports, sheet, [r.moved for r in mk_runs]
 
+@conforming_only
 def test_load_flagged_only_in_the_epc_is_non_conforming_and_out_of_the_ledger():
     # ss is conforming in the PWB, flagged in the EPC (80 MW): out of the area's target and of Final MW, and set to 80 MW 1:1.
     sa, targets, reports, sheet, _ = nonc_hour([('ss', 1, 'Closed', 50.0, 0.0, 0.0, 0.0)], [('ss', 1, 'Closed', 80.0, 0.0, 0.0, 0.0)],
@@ -716,6 +720,7 @@ def test_load_flagged_only_in_the_epc_is_non_conforming_and_out_of_the_ledger():
     assert 'unexplained' not in row['Note'] and 'non-conforming set to EPC: 80.0 MW (1 load)' in row['Note']
     assert not sheet['Note'].str.contains('unexplained').any()
 
+@conforming_only
 def test_an_area_with_only_nonconforming_loads_gets_a_load_row_for_the_note():
     case = loads([('k', 2, 'Closed', 40.0, 0.0, 0.0, 0.0)]).assign(AGC='NO')
     targets, reports = area.build_targets({'Load': loads([]), 'Gen': gens([])}, {'Load': case, 'Gen': gens([])})
@@ -724,6 +729,7 @@ def test_an_area_with_only_nonconforming_loads_gets_a_load_row_for_the_note():
     assert out['Note'].iloc[0] == 'non-conforming left as is: 40.0 MW'
     assert len(targets['Load']) == 0
 
+@conforming_only
 def test_nonconforming_load_held_for_voltage_keeps_the_ledger_and_the_makeup_off_conforming_loads():
     # ss (bus 4) sags below the voltage band: held, then excluded 30 MW short of its EPC value. The make-up must not put
     # those 30 MW on l1, and the ledger (which leaves ss out) still holds.
@@ -768,6 +774,7 @@ def test_non_conforming_loads_open_in_both_cases_are_not_target_rows():
     row = sheet[sheet['Group'] == 'Load'].iloc[0]
     assert 'non-conforming set to EPC: 25.0 MW (1 load)' in row['Note']
 
+@conforming_only
 def test_nonconforming_loads_take_the_epc_status_and_those_without_a_key_are_left_alone():
     # s1: Open in the seed, Closed in the EPC (SMW 30; its I 5 and Z 5 don't count): closed in. s2: Closed in the seed, Open in the EPC: opened.
     # s3: no EPC key: untouched. Dist gen of the 1:1 loads goes Open & 0.
@@ -788,6 +795,44 @@ def test_nonconforming_loads_take_the_epc_status_and_those_without_a_key_are_lef
     assert 'non-conforming set to EPC: 30.0 MW (2 loads)' in row['Note'] and 'non-conforming left as is: 30.0 MW' in row['Note']
     assert row['Final MW'] == row['Target MW'] == 120.0 and not sheet['Note'].str.contains('unexplained').any()
 
+def test_match_total_load_has_the_conforming_loads_absorb_the_nonconforming_difference():
+    # EPC: l1 120 (Mvar 12), k 80, e 20 (EPC only) = 220 MW. PWB: k is set to 80; p (50 MW, PWB only) stays: l1 takes 220 - 80 - 50 = 90.
+    rows = [('k', 1, 'Closed', 60.0, 0.0, 0.0, 0.0), ('p', 1, 'Closed', 50.0, 0.0, 0.0, 5.0)]
+    epc_rows = [('k', 1, 'Closed', 80.0, 0.0, 0.0, 0.0), ('e', 1, 'Closed', 20.0, 0.0, 0.0, 2.0)]
+    sa, _, _, sheet, _ = nonc_hour(rows, epc_rows, flags=('NO', 'NO'), epc_flags=('NO', 'NO'))
+    out = sa.table('Load').set_index('ObjectID')
+    assert out['SMW'].round(6).to_dict() == {'l1': 90.0, 'k': 80.0, 'p': 50.0} and abs(out['SMvar'].sum() - 14.0) < 1e-9
+    row = sheet[sheet['Group'] == 'Load'].iloc[0]
+    assert np.allclose([row[c] for c in ('Seed MW', 'Target MW', 'Unmet MW', 'Final MW', 'Error MW', 'Target Mvar', 'Final Mvar')], [310, 220, 0, 220, 0, 14, 14]), row
+    assert (row['Online Seed'], row['Online Final']) == (3, 3)
+    for text in ('left as is: 50.0 MW', 'only in the EPC, carried by the conforming loads: 20.0 MW (1 load)', 'moved to match the total: -30.0 MW'):
+        assert text in row['Note'], row['Note']
+    assert 'unexplained' not in row['Note'], row['Note']
+
+def test_match_total_load_makes_up_a_held_nonconforming_load():
+    # ss is held 30 MW short of its EPC value: l1 takes them, so the area still ends on 200 MW.
+    sa, _, _, sheet, _ = nonc_hour([('ss', 1, 'Closed', 50.0, 0.0, 0.0, 0.0)], [('ss', 1, 'Closed', 80.0, 0.0, 0.0, 0.0)],
+                                   flags=('NO',), epc_flags=('NO',), low=(4,))
+    assert sa.table('Load').set_index('ObjectID')['SMW'].round(6).to_dict() == {'l1': 150.0, 'ss': 50.0}
+    row = sheet[sheet['Group'] == 'Load'].iloc[0]
+    assert np.allclose([row[c] for c in ('Target MW', 'Not Reached MW', 'Make-up MW', 'Final MW')], [200, 30, 30, 200]), row
+    assert 'unexplained' not in row['Note'], row['Note']
+
+def test_match_total_load_counts_a_matched_load_in_the_area_each_case_has_it_in():
+    # k (80 MW) is in area 2 in the EPC and in area 1 in the PWB: area 1's l1 makes room for it, area 2's l2 carries it.
+    case = loads([('l1', 1, 'Closed', 100.0, 0.0, 0.0, 0.0), ('k', 1, 'Closed', 10.0, 0.0, 0.0, 0.0), ('l2', 2, 'Closed', 100.0, 0.0, 0.0, 0.0)]).assign(AGC=['YES', 'NO', 'YES'])
+    targets, _ = area.build_targets({'Load': case.assign(SMW=[100.0, 80.0, 100.0], AreaNumber=[1, 2, 2]), 'Gen': gens([])}, {'Load': case, 'Gen': gens([])})
+    assert targets['Load']['SMW_Target'].round(6).to_dict() == {'l1': 20.0, 'l2': 180.0, 'k': 80.0}
+
+def test_match_total_load_warns_when_the_nonconforming_load_is_above_the_epcs_total():
+    case = loads([('l1', 1, 'Closed', 100.0, 0.0, 0.0, 0.0), ('p', 1, 'Closed', 500.0, 0.0, 0.0, 0.0)]).assign(AGC=['YES', 'NO'])
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        targets, reports = area.build_targets({'Load': case[:1], 'Gen': gens([])}, {'Load': case, 'Gen': gens([])})
+    r = reports['area_load'].iloc[0]
+    assert targets['Load']['SMW_Target'].to_dict() == {'l1': 0.0} and (r['Target MW'], r['Planned MW'], r['Unmet MW']) == (100.0, 500.0, -400.0)
+    assert 'cannot make up' in out.getvalue() and '1 (-400 MW Unmet)' in out.getvalue(), out.getvalue()
+
+@conforming_only
 def test_loss_estimate_counts_one_to_one_loads_at_their_epc_value_and_others_at_seed():
     # Area 1 seed load: l1 200 + ss 50 (EPC 100) + kl 30 (no key, left as is) = 280; target: l1 120 + ss 100 + kl 30 = 250.
     case = loads([('l1', 1, 'Closed', 200.0, 0.0, 0.0, 0.0), ('ss', 1, 'Closed', 50.0, 0.0, 0.0, 0.0),
@@ -877,6 +922,7 @@ def test_load_targets_warns_when_an_area_is_scaled_up_steeply():
     assert df['SMW_Target'].to_dict() == {'a1': 500.0, 'b1': 300.0, 'c1': 8.0, 'd1': 100.0}     # Targets are unchanged.
     assert run([0.5, 300.0, 1.0, 100.0])[0] == ''
 
+@conforming_only
 def test_a_non_conforming_load_only_in_the_epc_is_noted_as_not_served():
     case = loads([('l1', 1, 'Closed', 100.0, 0.0, 0.0, 10.0)]).assign(NomkV=230.0, BusName='b')
     epc = loads([('l1', 1, 'Closed', 100.0, 0.0, 0.0, 10.0), ('n1', 1, 'Closed', 200.0, 0.0, 0.0, 20.0), ('n2', 2, 'Closed', 5.0, 0.0, 0.0, 0.0),
