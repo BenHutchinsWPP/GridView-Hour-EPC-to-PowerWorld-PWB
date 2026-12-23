@@ -62,7 +62,8 @@ def shortfall(epc_gen: pd.DataFrame, case_gen: pd.DataFrame, gen_report: pd.Data
     return out.astype({c: 'Int64' for c in ('EPC BusNum', 'PWB BusNum', 'EPC Units', 'PWB Units')})   # Blank, not 101.0.
 
 def build_targets(epc: dict[str, pd.DataFrame], case: dict[str, pd.DataFrame], swing_buses: Collection[int] = (),
-                  island_by_bus: pd.Series | None = None, hydro_priority: pd.DataFrame | None = None) -> tuple[dict, dict]:
+                  island_by_bus: pd.Series | None = None, hydro_priority: pd.DataFrame | None = None,
+                  epc_island_by_bus: pd.Series | None = None) -> tuple[dict, dict]:
     """
     Returns (targets {'Gen', 'Load'} for scale.iterate_to_gen_load_targets(), reports {'area_load', 'area_gen', ...}).
     reports['shortfall']: the `shortfall` sheet (shortfall()).
@@ -78,14 +79,16 @@ def build_targets(epc: dict[str, pd.DataFrame], case: dict[str, pd.DataFrame], s
     (the main island's units carry the whole area target), and are left out of the area seed totals, like
     non-conforming loads. Those Closed in the seed are added back as excluded rows targeted Open at 0 MW (turned off
     before scaling), so the log names them (islands.island_reason(); their Islanded column is True); reports['islanded']
-    has their seed MW per (AreaNumber, Group). The EPC's gens/loads on such buses are left out of the targets too (islands.epc_off_island(); an
-    EPC bus not in the seed keeps counting): reports['islanded_epc'] has the MW the targets would have counted
-    (Closed; not DC ties, swing-bus gens, or non-conforming loads) per (AreaNumber, Group).
+    has their seed MW per (AreaNumber, Group).
+    epc_island_by_bus (islands.epc_islands()): the EPC's gens/loads outside the EPC's own main island are left out of the
+    targets. Those in it all count, also on a bus which the PWB has in another island: the PWB's main island carries them.
+    reports['islanded_epc'] has the MW left out which the targets would have counted (Closed; not DC ties, swing-bus gens,
+    or non-conforming loads) per (AreaNumber, Group).
     """
     epc = dict(epc)
     if case_tables.GEN_TYPES_FROM_PWB:
         epc['Gen'] = case_tables.pwb_gen_types(epc['Gen'], case['Gen'])
-    off = {t: islands.epc_off_island(epc[t], island_by_bus) for t in ('Gen', 'Load')}
+    off = {t: islands.island_reason(epc[t], epc_island_by_bus) != '' for t in ('Gen', 'Load')}
     og, ol = epc['Gen'][off['Gen']], epc['Load'][off['Load']]
     is_net = area_load.netted_gens(epc['Gen'], case['Gen'])
     # Load units and netted gens: load, -MW (netted ones on a swing bus too, as loads there count).
@@ -100,7 +103,7 @@ def build_targets(epc: dict[str, pd.DataFrame], case: dict[str, pd.DataFrame], s
     islanded_epc = islanded_epc.groupby(level=['AreaNumber', 'Group']).sum()    # Load units and loads share an area's Load row.
     if off['Gen'].any() or off['Load'].any():
         print(f"EPC: {off['Gen'].sum()} gens ({og['MWSetPoint'].sum():.1f} MW) and {off['Load'].sum()} loads ({ol['SMW'].sum():.1f} MW) "
-              f"on buses outside the seed's main island left out of the targets.")
+              f"outside the EPC's main island left out of the targets.")
     netted = epc['Gen'][is_net & ~off['Gen'] & case_tables.closed(epc['Gen'])]
     epc = {'Gen': epc['Gen'][~off['Gen'] & ~is_net], 'Load': epc['Load'][~off['Load']]}
     case_reason = {t: islands.island_reason(case[t], island_by_bus) for t in ('Gen', 'Load')}
@@ -148,6 +151,7 @@ def compute_targets(SimAuto: pw.SimAutoApi, gv_fp: Path, pw_fp: Path) -> tuple[d
     """Opens the EPC and the PWB, and returns build_targets() of their loads & gens. Closes the case."""
     pw.open_case(SimAuto, gv_fp)
     epc = case_tables.read_case(SimAuto)
+    epc_island_by_bus = islands.epc_islands(SimAuto)
     pw.open_case(SimAuto, pw_fp)
     case = case_tables.read_case(SimAuto)
     slack = slack_buses(SimAuto)
@@ -155,7 +159,8 @@ def compute_targets(SimAuto: pw.SimAutoApi, gv_fp: Path, pw_fp: Path) -> tuple[d
     island_by_bus = islands.seed_islands(SimAuto, slack)
     SimAuto.CloseCase()
     priority = hydro.read_priority() if hydro.MODE != 'off' else None
-    targets, reports = build_targets(epc, case, swing_buses=slack, island_by_bus=island_by_bus, hydro_priority=priority)
+    targets, reports = build_targets(epc, case, swing_buses=slack, island_by_bus=island_by_bus, hydro_priority=priority,
+                                     epc_island_by_bus=epc_island_by_bus)
     reports['area_loss'] = loss_estimate(targets, reports['area_load'], seed_loss)
     return targets, reports
 

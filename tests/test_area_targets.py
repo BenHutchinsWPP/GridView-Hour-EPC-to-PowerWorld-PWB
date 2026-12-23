@@ -263,7 +263,7 @@ def test_netted_gens_outside_the_main_island_are_left_out():
     epc, case = netted_cases()
     with saved_settings():
         area_load.NETTED_GEN_IDS = {'DG'}
-        targets, reports = area.build_targets(epc, case, island_by_bus=pd.Series({1: 1, 11: 2}))
+        targets, reports = area.build_targets(epc, case, epc_island_by_bus=pd.Series({1: 1, 11: 2, 12: 1, 13: 1}))
     assert abs(targets['Load']['SMW_Target'].sum() - 950.0) < 1e-9 and reports['islanded_epc'].to_dict() == {(1, 'Load'): -300.0}
 
 def test_netted_gens_over_the_area_load_take_it_to_0_and_warn():
@@ -589,9 +589,9 @@ def test_decommit_skips_a_unit_which_cannot_go_and_tries_the_next():
     rows = gens([('A', 1, '1', 'Closed', 'GT', 1.0, 500.0, 0.0), ('B', 1, '2', 'Closed', 'GT', 1.0, 50.0, 0.0), ('C', 1, '3', 'Closed', 'GT', 1.0, 50.0, 0.0)])
     assert area_gen.commit(rows, 520.0 * area_gen.COMMIT_MAX_CF, 'Thermal', {'B', 'C'}).tolist() == [True, False, True]
 
-def test_epc_units_on_islanded_seed_buses_are_left_out_of_the_targets():
+def test_epc_units_outside_the_epcs_main_island_are_left_out_of_the_targets():
     # (a) EPC hydro e2 and EPC load e2 on bus 2 (island 2) are out of Target MW and the Note says so; (c) bus 4 has a blank
-    # island: dropped; (b) EPC X1 on bus 77 (not in the seed) still counts, netted when negative. Not counted in the Note:
+    # island: dropped; (b) EPC X1 on bus 77 (main island) counts, netted when negative. Not counted in the Note:
     # an Open EPC gen, a DC tie, a non-conforming load.
     case_gen = gens([('h1', 1, '1', 'Closed', 'HY', 100.0, 200.0, 0.0), ('h2', 1, '2', 'Closed', 'HY', 100.0, 200.0, 0.0)]).assign(BusNum=[1, 2])
     epc_gen = gens([('e1', 1, '1', 'Closed', 'HY', 150.0, 200.0, 0.0), ('e2', 1, '2', 'Closed', 'HY', 40.0, 200.0, 0.0),
@@ -601,10 +601,10 @@ def test_epc_units_on_islanded_seed_buses_are_left_out_of_the_targets():
     epc_load = loads([('l1', 1, 'Closed', 120.0, 0.0, 0.0, 10.0), ('e2', 1, 'Closed', 50.0, 0.0, 0.0, 5.0),
                       ('X1', 1, 'Closed', -30.0, 0.0, 0.0, 0.0), ('nc', 1, 'Closed', 7.0, 0.0, 0.0, 0.0)]).assign(BusNum=[1, 2, 77, 2])
     epc_load.loc[3, 'AGC'] = 'NO'
-    island_by_bus = pd.Series([1.0, 2.0, np.nan], index=[1, 2, 4])
+    island_by_bus = pd.Series([1.0, 2.0, np.nan, 1.0], index=[1, 2, 4, 77])
     with saved_settings():
         area_load.SCALE_NONCONFORMING = False
-        targets, reports = area.build_targets({'Gen': epc_gen, 'Load': epc_load}, {'Gen': case_gen, 'Load': case_load}, island_by_bus=island_by_bus)
+        targets, reports = area.build_targets({'Gen': epc_gen, 'Load': epc_load}, {'Gen': case_gen, 'Load': case_load}, epc_island_by_bus=island_by_bus)
     g = reports['area_gen'].set_index('GenType')
     assert g.loc['Hydro', 'Target MW'] == 150.0                                  # e2 (40) and e3 (30, blank island) are out.
     assert reports['area_load'].set_index('AreaNumber').loc[1, 'Target MW'] == 90.0     # 120 - 30 netted; e2 (50) out; nc not counted.
@@ -615,7 +615,16 @@ def test_epc_units_on_islanded_seed_buses_are_left_out_of_the_targets():
     # (d) Without islands nothing is left out.
     targets, reports = area.build_targets({'Gen': epc_gen, 'Load': epc_load}, {'Gen': case_gen, 'Load': case_load})
     assert reports['islanded_epc'].empty and reports['area_gen'].set_index('GenType').loc['Hydro', 'Target MW'] == 220.0
-    assert islands.epc_off_island(epc_load, None).sum() == 0
+
+def test_epc_main_island_units_count_though_the_pwb_has_their_bus_in_another_island():
+    # Bus 2 is islanded in the PWB only: h2 and l2 go off there, and h1 and l1 carry the EPC's whole 150 / 300 MW.
+    gen = gens([('h1', 1, '1', 'Closed', 'HY', 100.0, 200.0, 0.0), ('h2', 1, '2', 'Closed', 'HY', 50.0, 200.0, 0.0)]).assign(BusNum=[1, 2])
+    load = loads([('l1', 1, 'Closed', 200.0, 0.0, 0.0, 20.0), ('l2', 1, 'Closed', 100.0, 0.0, 0.0, 10.0)]).assign(BusNum=[1, 2])
+    targets, reports = area.build_targets({'Gen': gen, 'Load': load}, {'Gen': gen, 'Load': load}, island_by_bus=pd.Series({1: 1, 2: 2}),
+                                          epc_island_by_bus=pd.Series({1: 1, 2: 1}))
+    assert targets['Gen']['MWSetPoint_Target'].to_dict() == {'h1': 150.0, 'h2': 0.0}
+    assert targets['Load']['SMW_Target'].round(6).to_dict() == {'l1': 300.0, 'l2': 0.0}
+    assert reports['islanded_epc'].empty and reports['area_load']['Unmet MW'].abs().max() < 1e-6
 
 def test_islanded_units_take_no_share_of_the_area_targets():
     # Two hydro units at 100 MW, h2 in island 2. The EPC's 150 MW all goes to h1; h2 stays at 100, excluded.

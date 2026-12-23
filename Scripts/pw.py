@@ -248,6 +248,15 @@ def solve(SimAuto: SimAutoApi) -> bool:
     max_mismatch = ((df['MismatchP']**2.0 + df['MismatchQ']**2.0)**0.5).max()
     return bool(max_mismatch < MVA_MISMATCH_THRESHOLD)
 
+def solve_dc(SimAuto: SimAutoApi) -> bool:
+    """Solves the open case as a DC power flow (no mismatch check: it has no Mvar solution)."""
+    run(SimAuto, 'EnterMode(RUN);')
+    result = SimAuto.RunScriptCommand('SolvePowerFlow(DC);')
+    run(SimAuto, 'EnterMode(EDIT);')
+    if result[0] != '':
+        print(result[0])
+    return result[0] == ''
+
 def write_excel(fp: Path, sheets: dict[str,pd.DataFrame]) -> None:
     """Writes one sheet per dataframe. A named index (e.g. ObjectID) is written as a column.
     Written beside fp and renamed, so a process killed meanwhile never leaves half a workbook under its name."""

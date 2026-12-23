@@ -341,6 +341,22 @@ def test_seed_islands_are_not_checked_when_the_swing_is_not_in_island_1():
     got = islands.seed_islands(sa, [1, 2])
     assert got is not None and got.to_dict()[2] == 2
 
+def test_epc_islands_solves_as_dc_and_puts_ac_back():
+    gen, load = swing_case()
+    class Dc(SwingSimAuto):
+        fail = False
+        def RunScriptCommand(self, command):
+            if command.startswith('SolvePowerFlow'):
+                assert self.applied[('Sim_Solution_Options_Value', 'DCApprox')]['ValueField'] == 'YES'
+                return ('no solution',) if self.fail else ('',)
+            return super().RunScriptCommand(command)
+    for slack, fail in ((1, False), (1, True), (2, False)):
+        sa = Dc(gen, load, slack=[slack])
+        sa.islands, sa.fail = {2: '2'}, fail
+        got = islands.epc_islands(sa)
+        assert (got is None) == (fail or slack == 2) and (got is None or got.to_dict() == {1: 1, 2: 2, 3: 1, 99: 1})
+        assert sa.applied[('Sim_Solution_Options_Value', 'DCApprox')]['ValueField'] == 'NO'
+
 def test_a_unit_on_a_bus_out_of_band_from_the_start_is_held_before_scaling_begins():
     gen = targets_df(ObjectID=['g1', 'g2'], BusNum=[1, 2], ID='1', Status='Closed', Status_Target='Closed',
                      MWSetPoint=[10.0, 10.0], MWSetPoint_Target=[20.0, 20.0])

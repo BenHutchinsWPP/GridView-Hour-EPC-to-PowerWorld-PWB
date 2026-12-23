@@ -1,11 +1,12 @@
 """
-Electrical islands: which buses are outside the seed's main island, and turning off the gens & loads there before scaling (both modes).
+Electrical islands: which buses are outside the main island of the seed (both modes: its gens & loads there are turned off before
+scaling) and of the EPC (area mode: its gens & loads there are left out of the targets).
 """
 from collections.abc import Collection, Iterable, Sequence
 import numpy as np
 import pandas as pd
 from . import case_tables, pw, scale
-from .swing import SWING_ID
+from .swing import SWING_ID, slack_buses
 
 MAIN_ISLAND = 1     # Bus IslandNumber of the main island. Any other (or blank) is a separate island.
 
@@ -28,16 +29,33 @@ def seed_islands(SimAuto: pw.SimAutoApi, swing_buses: Collection[int]) -> pd.Ser
         return None
     return checked_islands(SimAuto, swing_buses)
 
-def checked_islands(SimAuto: pw.SimAutoApi, swing_buses: Collection[int]) -> pd.Series | None:
+def epc_islands(SimAuto: pw.SimAutoApi) -> pd.Series | None:
+    """
+    With the EPC open: solves it as a DC power flow (GridView's own balance is DC, and PowerWorld numbers the islands
+    when it solves), and returns checked_islands(), or None (a warning: all of the EPC counts) if it doesn't solve. Read
+    the EPC's tables first: the solution moves its slack.
+    """
+    dc = lambda value: pw.set_df(SimAuto, 'Sim_Solution_Options_Value', pd.DataFrame({'VariableName': ['DCApprox'], 'ValueField': [value]}),
+                                 ['VariableName', 'ValueField'])
+    dc('YES')
+    try:
+        if not pw.solve_dc(SimAuto):
+            print('WARNING: the EPC does not solve as a DC power flow; its islands are not checked.')
+            return None
+        return checked_islands(SimAuto, slack_buses(SimAuto), 'EPC')
+    finally:
+        dc('NO')        # The PWB, opened next, must solve as AC.
+
+def checked_islands(SimAuto: pw.SimAutoApi, swing_buses: Collection[int], case: str = 'PWB') -> pd.Series | None:
     """
     bus_islands() of the open, solved case, or None (with a warning) if no swing bus is in island MAIN_ISLAND (the
-    numbering isn't what this code expects). A live second island has a slack bus of its own: one swing bus in the
-    main island is enough.
+    numbering isn't what this code expects, or there is no swing bus). A live second island has a slack
+    bus of its own: one swing bus in the main island is enough.
     """
     islands = bus_islands(SimAuto)
     on_swing = islands.reindex(list(swing_buses))
-    if len(on_swing) and not (on_swing == MAIN_ISLAND).any():
-        print(f'WARNING: the swing bus is in island {on_swing.tolist()}, not {MAIN_ISLAND}; islands are not checked.')
+    if not (on_swing == MAIN_ISLAND).any():
+        print(f'WARNING: the {case}\'s swing bus is in island {on_swing.tolist()}, not {MAIN_ISLAND}; its islands are not checked.')
         return None
     return islands
 
@@ -72,15 +90,6 @@ def mark_cut_off(final: dict[str, pd.DataFrame], targets: dict[str, pd.DataFrame
     if found:
         print(f'WARNING: cut off from the main island while scaling, though still Closed: {" and ".join(found)}. '
               'Left out of Final MW; the exceptions sheet lists them.')
-
-def epc_off_island(df: pd.DataFrame, island_by_bus: pd.Series | None) -> pd.Series:
-    """
-    Per EPC row: True if its bus is in the seed but outside the main island (a blank island too). A bus not in the seed
-    is False: the PWB has nothing there to turn off, so the EPC row keeps counting. All False without island_by_bus.
-    """
-    if island_by_bus is None or not len(df):
-        return pd.Series(False, index=df.index)
-    return df['BusNum'].isin(island_by_bus.index) & (df['BusNum'].map(island_by_bus) != MAIN_ISLAND).fillna(True)
 
 def print_islanded(counts: dict[str, int], reasons: Iterable[str]) -> None:
     """One line for the units found outside the main island, if any."""

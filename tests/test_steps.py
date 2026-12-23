@@ -441,9 +441,10 @@ def test_step_02_warns_once_when_prepared_pwb_is_unconverted():
 
 def test_step_02_excludes_units_outside_the_main_island_before_the_prebalance():
     # h1 (bus 2) is in island 2: excluded with that reason, turned off before scaling, not counted by the pre-balance.
-    # The EPC's e2 (50 MW Hydro) sits on bus 2 too: left out of the targets, so Hydro has Target 0, Unmet 0, and the Note says both.
+    # The EPC has bus 2 in island 2 as well (its slack, e9, is in the main island): its e2 (50 MW Hydro) is left out of the targets, so Hydro has Target 0, Unmet 0, and the Note says both.
     gen, load = two_cases()
-    epc_gen = gens([('e1', 1, '1', 'Closed', 'GT', 150.0, 1000.0, 0.0), ('e2', 1, '2', 'Closed', 'HY', 50.0, 1000.0, 0.0)]).assign(BusNum=[1, 2], MW=0.0, NomkV=230.0, BusName='b')
+    epc_gen = gens([('e1', 1, '1', 'Closed', 'GT', 150.0, 1000.0, 0.0), ('e2', 1, '2', 'Closed', 'HY', 50.0, 1000.0, 0.0),
+                    ('e9', 1, '1', 'Closed', 'GT', 0.0, 1000.0, 0.0)]).assign(BusNum=[1, 2, 99], MW=0.0, NomkV=230.0, BusName='b')
     epc_load = loads([('e1', 1, 'Closed', 300.0, 0.0, 0.0, 30.0)]).assign(BusNum=3, NomkV=230.0, BusName='b')
     with saved_settings(), tempfile.TemporaryDirectory() as d:
         s, gv_fp, out_fp = hour_files(Path(d), 'area')

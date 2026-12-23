@@ -518,7 +518,8 @@ def test_areas_adds_up_an_islanded_load_unit_and_an_islanded_load_of_one_area():
     gen = gens([('g1', 1, '1', 'Closed', 'GT', 100.0, 200.0, 0.0), ('m', 1, '2', 'Closed', 'MP', -30.0, 0.0, -50.0)]).assign(BusNum=[1, 2])
     load = loads([('l1', 1, 'Closed', 100.0, 0.0, 0.0, 0.0), ('li', 1, 'Closed', 10.0, 0.0, 0.0, 0.0)]).assign(BusNum=[1, 2])
     with contextlib.redirect_stdout(io.StringIO()):
-        _, reports = area.build_targets({'Gen': gen, 'Load': load}, {'Gen': gen, 'Load': load}, island_by_bus=pd.Series([1.0, 2.0], index=[1, 2]))
+        _, reports = area.build_targets({'Gen': gen, 'Load': load}, {'Gen': gen, 'Load': load}, island_by_bus=pd.Series([1.0, 2.0], index=[1, 2]),
+                                        epc_island_by_bus=pd.Series([1.0, 2.0], index=[1, 2]))
         out = hour_log.areas(None, reports)
     for side in ('islanded', 'islanded_epc'):
         assert reports[side].to_dict() == {(1, 'Load'): 40.0}, reports[side]
