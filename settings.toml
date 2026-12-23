@@ -64,6 +64,11 @@ scale_nonconforming = false
 # as (its target load / its seed load) ** loss_exponent. 2 = I^2 R; 0 = losses stay at their seed values. The areas
 # sheet shows Seed, Est. and Final Loss MW, to check it by.
 loss_exponent = 2.0
+# Which EPC gens and loads count in the area targets. true = all those in the EPC's own main island (the EPC is solved as a
+# DC power flow to find it), so what the PWB has disconnected is carried by the PWB's other units and the area totals match.
+# false = no DC solve: the EPC's units on buses which the PWB has outside its main island are left out, so the PWB's other
+# units aren't pushed above their own EPC values, but the area totals are short by that much.
+epc_dc_islands = true
 # Keep each area's gen total on target. In the plan: what an area & GenType's own units can't take (no units, or
 # capped at MWMax) goes onto the area's other GenTypes. After the main scaling: what excluded/held units didn't reach
 # goes onto the other units of their area & GenType, then the area's other gens (or their area's load), before the

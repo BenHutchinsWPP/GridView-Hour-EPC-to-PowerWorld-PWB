@@ -46,6 +46,13 @@ def epc_islands(SimAuto: pw.SimAutoApi) -> pd.Series | None:
     finally:
         dc('NO')        # The PWB, opened next, must solve as AC.
 
+def pwb_islands_for_epc(epc: dict[str, pd.DataFrame], island_by_bus: pd.Series | None) -> pd.Series | None:
+    """The PWB's islands (seed_islands()) for the EPC's units: an EPC bus which the PWB lacks counts as in the main island."""
+    if island_by_bus is None:
+        return None
+    buses = {n for df in epc.values() for n in df['BusNum']}
+    return island_by_bus.reindex(island_by_bus.index.union(sorted(buses)), fill_value=MAIN_ISLAND)
+
 def checked_islands(SimAuto: pw.SimAutoApi, swing_buses: Collection[int], case: str = 'PWB') -> pd.Series | None:
     """
     bus_islands() of the open, solved case, or None (with a warning) if no swing bus is in island MAIN_ISLAND (the

@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from helpers import cell, FakeSimAuto, SwingSimAuto, gens, hour_files, load_step_02, load_step_02_module, loads, module_settings, restore_settings, saved_settings, seed_files, swing_case
-from Scripts import hour, parallel, pw, prep, scale, seed, balance, hour_log, topology, case_tables, area_gen
+from Scripts import area, hour, parallel, pw, prep, scale, seed, balance, hour_log, topology, case_tables, area_gen
 
 def saved_name(fp):
     """The name a case being saved ends up under (pw.save_case() renames it)."""
@@ -469,6 +469,32 @@ def test_step_02_excludes_units_outside_the_main_island_before_the_prebalance():
     assert (hydro['Seed MW'], hydro['Target MW'], hydro['Unmet MW'], hydro['Final MW']) == (0.0, 0.0, 0.0, 0.0)
     assert 'outside main island, turned off: 100.0 MW' in hydro['Note'] and 'unexplained' not in hydro['Note']
     assert 'EPC outside main island, left out: 50.0 MW' in hydro['Note']
+
+def test_epc_dc_islands_picks_whose_islands_leave_epc_units_out():
+    # Load buses 3, 4 and 5 (100 MW each in the EPC). The PWB has 4 in island 2 and lacks 5; the EPC has 5 in island 2.
+    gen, _ = two_cases()
+    rows = [(f'l{n}', 1, 'Closed', 100.0, 0.0, 0.0, 10.0) for n in (3, 4, 5)]
+    epc_load = loads(rows).assign(BusNum=[3, 4, 5], NomkV=230.0, BusName='b')
+    class OwnIslands(CaseSimAuto):
+        solves: list
+        def OpenCase(self, fp):
+            self.islands = {5: '2'} if fp.endswith('.epc') else {4: '2'}
+            return super().OpenCase(fp)
+        def RunScriptCommand(self, command):
+            self.solves += [command] if command.startswith('SolvePowerFlow') else []
+            return super().RunScriptCommand(command)
+    for dc, left_out in ((True, 'l5'), (False, 'l4')):
+        with saved_settings(), tempfile.TemporaryDirectory() as d:
+            area.EPC_DC_ISLANDS = dc
+            _, gv_fp, _ = hour_files(Path(d), 'area')
+            sa = OwnIslands({'h1.epc': (gen, epc_load), 'Prepared.pwb': (gen, epc_load[:2])}, slack=[99])
+            sa.solves = []
+            epc_load.loc[epc_load['ObjectID'] == left_out, 'SMW'] = 70.0      # Told apart by its MW.
+            targets, reports = area.compute_targets(sa, gv_fp, Path(d) / 'Prepared.pwb')
+            epc_load['SMW'] = 100.0
+        assert reports['islanded_epc'].to_dict() == {(1, 'Load'): 70.0}, dc
+        assert targets['Load']['SMW_Target'].round(6).to_dict() == {'l3': 200.0, 'l4': 0.0}
+        assert ('SolvePowerFlow(DC);' in sa.solves) == dc
 
 def test_step_02_runs_a_makeup_only_in_area_mode_when_something_is_short():
     gen, load = two_cases()
